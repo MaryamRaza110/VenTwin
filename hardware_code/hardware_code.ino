@@ -1,4 +1,5 @@
 #include <DHT.h>
+#include "MqttCloud.h"
 
 #define DHT_PIN     4
 #define DHT_TYPE    DHT11
@@ -13,10 +14,10 @@
 
 // Hysteresis thresholds
 const float TEMP_ON     = 30.0;
-const float HUMIDITY_ON = 70.0;
+const float HUMIDITY_ON = 90.0;
 
 const float TEMP_OFF     = 29.0;
-const float HUMIDITY_OFF = 65.0;
+const float HUMIDITY_OFF = 85.0;
 
 // How long the fan stays off after the button is pressed
 // while the sensor condition is still calling for the fan
@@ -86,6 +87,10 @@ const char* buttonText() {
 void setup() {
 
   Serial.begin(115200);
+  delay(1000);
+
+  // Start Wi-Fi and MQTT
+  VentTwinMQTT::begin();
 
   pinMode(BUTTON_PIN, INPUT_PULLUP);
 
@@ -110,6 +115,7 @@ void setup() {
 // =================================
 
 void loop() {
+  VentTwinMQTT::loop();
 
   // ---------------------------------
   // 1. PUSH BUTTON CONTROL
@@ -292,6 +298,17 @@ void loop() {
       else {
         Serial.println("Control Mode: AUTOMATIC");
       }
+      const char* modeText =
+    resumeTimerActive ? "PAUSED" :
+    manualOverride ? "MANUAL" : "AUTOMATIC";
+
+VentTwinMQTT::publishTelemetry(
+    temperature,
+    humidity,
+    fanOn,
+    buttonText(),
+    modeText
+);
     }
   }
 }
