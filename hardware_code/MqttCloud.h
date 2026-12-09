@@ -1,314 +1,353 @@
-#include <DHT.h>
-#include "MqttCloud.h"
 
-#define DHT_PIN     4
-#define DHT_TYPE    DHT11
-#define BUTTON_PIN  16
-#define RELAY_PIN   27
+#pragma once
 
-#define BUTTON_PRESSED_LEVEL LOW
+#include <WiFi.h>
+#include <PubSubClient.h>
 
-// Keep these values according to your relay test
-#define RELAY_ON    HIGH
-#define RELAY_OFF   LOW
+// ================================
+// MQTT SETTINGS (NO DEFAULT WIFI)
+// ================================
 
-// Hysteresis thresholds
-const float TEMP_ON     = 30.0;
-const float HUMIDITY_ON = 90.0;
+#define MQTT_PORT       1883
+#define MQTT_USERNAME   "venttwin"
+#define MQTT_PASSWORD   "VenTwin"
 
-const float TEMP_OFF     = 29.0;
-const float HUMIDITY_OFF = 85.0;
+#define MQTT_TOPIC      "venttwin/device01/telemetry"
 
-// How long the fan stays off after the button is pressed
-// while the sensor condition is still calling for the fan
-const unsigned long FAN_RESUME_DELAY_MS = 30000;
+// Scan tuning for /24 (or smaller) subnets
+#define MQTT_SCAN_TIMEOUT_MS  150
+#define MQTT_SCAN_MAX_HOSTS   254
 
-DHT dht(DHT_PIN, DHT_TYPE);
+namespace VentTwinMQTT {
 
-bool fanOn = false;
-
-// Button variables
-int lastButtonReading = HIGH;
-int stableButtonState = HIGH;
-
-unsigned long lastDebounceTime = 0;
-const unsigned long DEBOUNCE_MS = 50;
-
-// Sensor variables
-unsigned long lastSensorRead = 0;
-const unsigned long SENSOR_INTERVAL_MS = 2000;
-
-// Manual control variables
-bool manualOverride = false;
-
-// Automatic (hysteresis) state - what the sensors say the fan should be
-bool autoFanState = false;
-bool autoStateInitialized = false;
-
-// 30-second "paused" timer
-bool resumeTimerActive = false;
-unsigned long resumeTimerStart = 0;
-
-
-// =================================
-// FAN CONTROL
-// =================================
-
-void setFan(bool on) {
-
-  if (fanOn == on) {
-    return;
+  inline WiFiClient& wifiClient() {
+    static WiFiClient client;
+    return client;
   }
 
-  fanOn = on;
-
-  digitalWrite(RELAY_PIN, on ? RELAY_ON : RELAY_OFF);
-
-  Serial.print("Fan: ");
-  Serial.println(on ? "ON" : "OFF");
-}
-
-
-// =================================
-// BUTTON STATUS
-// =================================
-
-const char* buttonText() {
-
-  return (stableButtonState == BUTTON_PRESSED_LEVEL)
-         ? "PRESSED" : "NOT PRESSED";
-}
-
-
-// =================================
-// SETUP
-// =================================
-
-void setup() {
-
-  Serial.begin(115200);
-  delay(1000);
-
-  // Start Wi-Fi and MQTT
-  VentTwinMQTT::begin();
-
-  pinMode(BUTTON_PIN, INPUT_PULLUP);
-
-  digitalWrite(RELAY_PIN, RELAY_OFF);
-  pinMode(RELAY_PIN, OUTPUT);
-
-  dht.begin();
-
-  lastButtonReading = digitalRead(BUTTON_PIN);
-  stableButtonState = lastButtonReading;
-
-  Serial.println("Smart Ventilation Fan Started");
-  Serial.println("Initial Fan Status: OFF");
-
-  Serial.print("Button Status: ");
-  Serial.println(buttonText());
-}
-
-
-// =================================
-// MAIN LOOP
-// =================================
-
-void loop() {
-  VentTwinMQTT::loop();
-
-  // ---------------------------------
-  // 1. PUSH BUTTON CONTROL
-  // ---------------------------------
-
-  int reading = digitalRead(BUTTON_PIN);
-
-  if (reading != lastButtonReading) {
-    lastDebounceTime = millis();
+  inline PubSubClient& client() {
+    static PubSubClient mqtt(wifiClient());
+    return mqtt;
   }
 
-  if (millis() - lastDebounceTime > DEBOUNCE_MS) {
+  inline unsigned long& lastReconnectAttempt() {
+    static unsigned long lastAttempt = 0;
+    return lastAttempt;
+  }
 
-    if (reading != stableButtonState) {
+  inline String& ssidStore() {
+    static String ssid = "";
+    return ssid;
+  }
 
-      stableButtonState = reading;
+  inline String& passwordStore() {
+    static String password = "";
+    return password;
+  }
 
-      Serial.print("BUTTON: ");
-      Serial.println(buttonText());
+  inline IPAddress& brokerIpStore() {
+    static IPAddress ip(0, 0, 0, 0);
+    return ip;
+  }
 
-      // Detect button press
-      if (stableButtonState == BUTTON_PRESSED_LEVEL) {
+  inline bool& brokerFoundStore() {
+    static bool found = false;
+    return found;
+  }
 
-        manualOverride = true;
+  inline String readSerialLine(const char* prompt, bool maskInput = false) {
+    while (Serial.available() > 0) {
+      Serial.read();
+    }
 
-        if (fanOn && autoFanState) {
+    Serial.print(prompt);
+    String input = "";
 
-          // Fan is ON because of temperature/humidity:
-          // turn it off now, and bring it back after 30 seconds
-          setFan(false);
-
-          resumeTimerActive = true;
-          resumeTimerStart = millis();
-
-          Serial.println("Manual OFF: fan will resume in 30 seconds");
+    while (true) {
+      while (Serial.available() > 0) {
+        char c = (char)Serial.read();
+        if (c == '\r') {
+          continue;
         }
-        else {
-
-          // Normal manual toggle (cancels any pending resume)
-          resumeTimerActive = false;
-          setFan(!fanOn);
-
-          Serial.println("Manual Control Activated");
+        if (c == '\n') {
+          if (maskInput) {
+            Serial.println("********");
+          } else {
+            Serial.println(input);
+          }
+          input.trim();
+          return input;
         }
+        input += c;
       }
+      delay(10);
     }
   }
 
-  lastButtonReading = reading;
+  inline bool probeMqttBroker(const IPAddress& candidateIp, uint16_t port, uint16_t timeoutMs) {
+    WiFiClient probe;
+    probe.setTimeout(timeoutMs);
 
-
-  // ---------------------------------
-  // 1b. 30-SECOND RESUME TIMER
-  // ---------------------------------
-
-  if (resumeTimerActive &&
-      (millis() - resumeTimerStart >= FAN_RESUME_DELAY_MS)) {
-
-    resumeTimerActive = false;
-    manualOverride = false;   // back to automatic mode
-
-    if (autoFanState) {
-      Serial.println("30 seconds elapsed, condition still active");
-      Serial.println("Automatic Control: Fan ON");
-      setFan(true);
+    if (!probe.connect(candidateIp, port, timeoutMs)) {
+      return false;
     }
-    else {
-      Serial.println("30 seconds elapsed, condition cleared: fan stays OFF");
+
+    // Minimal MQTT 3.1.1 CONNECT packet with clientId "vtwin-probe"
+    const char* clientId = "vtwin-probe";
+    uint16_t idLen = strlen(clientId);
+
+    // Variable header (10 bytes: protocol name "MQTT" + level 4 + flags 0x02 + keepalive 10s)
+    // Payload: 2-byte length + clientId
+    uint8_t packet[32];
+    size_t idx = 0;
+
+    uint8_t remainingLength = 10 + 2 + idLen;
+    packet[idx++] = 0x10; // CONNECT packet type
+    packet[idx++] = remainingLength;
+
+    packet[idx++] = 0x00;
+    packet[idx++] = 0x04;
+    packet[idx++] = 'M';
+    packet[idx++] = 'Q';
+    packet[idx++] = 'T';
+    packet[idx++] = 'T';
+    packet[idx++] = 0x04; // MQTT 3.1.1
+    packet[idx++] = 0x02; // Clean session
+    packet[idx++] = 0x00;
+    packet[idx++] = 0x0A; // Keepalive = 10s
+
+    packet[idx++] = (uint8_t)(idLen >> 8);
+    packet[idx++] = (uint8_t)(idLen & 0xFF);
+    memcpy(&packet[idx], clientId, idLen);
+    idx += idLen;
+
+    probe.write(packet, idx);
+    probe.flush();
+
+    unsigned long start = millis();
+    while (probe.connected() && (millis() - start) < timeoutMs) {
+      if (probe.available() >= 2) {
+        uint8_t respType = probe.read();
+        uint8_t remLen = probe.read();
+        probe.stop();
+        // 0x20 = CONNACK
+        return (respType == 0x20 && remLen >= 2);
+      }
+      delay(5);
+    }
+
+    probe.stop();
+    return false;
+  }
+
+  inline bool discoverMqttBrokerIp(IPAddress& outIp) {
+    if (WiFi.status() != WL_CONNECTED) {
+      return false;
+    }
+
+    IPAddress localIp = WiFi.localIP();
+    IPAddress subnet = WiFi.subnetMask();
+
+    uint32_t ipNum = (uint32_t)localIp;
+    uint32_t maskNum = (uint32_t)subnet;
+    uint32_t networkNum = ipNum & maskNum;
+    uint32_t broadcastNum = networkNum | (~maskNum);
+
+    // Note: IPAddress on ESP32/Arduino is stored in network byte order in uint32_t
+    uint32_t netHost = ntohl(networkNum);
+    uint32_t bcastHost = ntohl(broadcastNum);
+    uint32_t selfHost = ntohl(ipNum);
+
+    if (bcastHost <= netHost + 1) {
+      return false;
+    }
+
+    uint32_t totalHosts = bcastHost - netHost - 1;
+    uint32_t scanLimit = totalHosts < MQTT_SCAN_MAX_HOSTS ? totalHosts : MQTT_SCAN_MAX_HOSTS;
+
+    Serial.printf(
+      "Scanning local subnet for MQTT broker on port %u (up to %u hosts)...\n",
+      MQTT_PORT,
+      scanLimit
+    );
+
+    for (uint32_t offset = 1; offset <= scanLimit; offset++) {
+      uint32_t candidateHost = netHost + offset;
+      if (candidateHost >= bcastHost) {
+        break;
+      }
+      if (candidateHost == selfHost) {
+        continue;
+      }
+
+      IPAddress candidateIp(htonl(candidateHost));
+
+      if (probeMqttBroker(candidateIp, MQTT_PORT, MQTT_SCAN_TIMEOUT_MS)) {
+        outIp = candidateIp;
+        Serial.print("MQTT broker found at IP: ");
+        Serial.println(outIp);
+        return true;
+      }
+
+      if (offset % 32 == 0) {
+        Serial.print(".");
+      }
+    }
+
+    Serial.println();
+    Serial.println("No MQTT broker discovered on local subnet.");
+    return false;
+  }
+
+  inline void begin() {
+    if (!Serial) {
+      Serial.begin(115200);
+    }
+
+    Serial.println();
+    Serial.println("=== VentTwin Wi-Fi & MQTT Setup ===");
+
+    Serial.print("Connecting to Wi-Fi \"");
+    Serial.print(ssidStore());
+    Serial.println("\"...");
+
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect(true);
+    delay(100);
+    WiFi.begin(ssidStore().c_str(), passwordStore().c_str());
+
+    int attempts = 0;
+    while (WiFi.status() != WL_CONNECTED && attempts < 30) {
+      delay(500);
+      Serial.print(".");
+      attempts++;
+    }
+
+    Serial.print("\nWiFi Status Code: ");
+Serial.println(WiFi.status());
+
+Serial.print("SSID received: ");
+Serial.println(ssidStore());
+
+Serial.print("Password length: ");
+Serial.println(passwordStore().length());
+
+    if (WiFi.status() != WL_CONNECTED) {
+      Serial.println();
+      Serial.println("Wi-Fi Connection Failed!");
+      brokerFoundStore() = false;
+      return;
+    }
+
+    Serial.println();
+    Serial.println("Wi-Fi Connected!");
+    Serial.print("Wi-Fi Name: ");
+    Serial.println(WiFi.SSID());
+    Serial.print("ESP32 IP Address: ");
+    Serial.println(WiFi.localIP());
+
+    IPAddress foundIp;
+    brokerFoundStore() = discoverMqttBrokerIp(foundIp);
+    if (brokerFoundStore()) {
+      brokerIpStore() = foundIp;
+      client().setServer(brokerIpStore(), MQTT_PORT);
+      client().setBufferSize(256);
     }
   }
 
-
-  // ---------------------------------
-  // 2. DHT11 SENSOR READINGS
-  // ---------------------------------
-
-  if (millis() - lastSensorRead >= SENSOR_INTERVAL_MS) {
-
-    lastSensorRead = millis();
-
-    float humidity = dht.readHumidity();
-    float temperature = dht.readTemperature();
-
-    Serial.println("-------------------------");
-
-    Serial.print("Button Status: ");
-    Serial.println(buttonText());
-
-    Serial.print("Fan Status: ");
-    Serial.println(fanOn ? "ON" : "OFF");
-
-    if (isnan(humidity) || isnan(temperature)) {
-
-      Serial.println("DHT11 sensor reading failed!");
-
+  inline void connectIfNeeded() {
+    if (WiFi.status() != WL_CONNECTED || client().connected()) {
+      return;
     }
-    else {
 
-      Serial.print("Temperature: ");
-      Serial.print(temperature);
-      Serial.println(" C");
+    if (millis() - lastReconnectAttempt() < 5000) {
+      return;
+    }
 
-      Serial.print("Humidity: ");
-      Serial.print(humidity);
-      Serial.println(" %");
+    lastReconnectAttempt() = millis();
 
-
-      // ---------------------------------
-      // 3. AUTOMATIC CONTROL (HYSTERESIS)
-      // ---------------------------------
-
-      bool previousAutoState = autoFanState;
-
-      if (temperature > TEMP_ON || humidity > HUMIDITY_ON) {
-        autoFanState = true;
+    if (!brokerFoundStore()) {
+      IPAddress foundIp;
+      brokerFoundStore() = discoverMqttBrokerIp(foundIp);
+      if (!brokerFoundStore()) {
+        return;
       }
-      else if (temperature <= TEMP_OFF && humidity <= HUMIDITY_OFF) {
-        autoFanState = false;
-      }
-      // Otherwise: inside the hysteresis band -> keep previous state
+      brokerIpStore() = foundIp;
+      client().setServer(brokerIpStore(), MQTT_PORT);
+      client().setBufferSize(256);
+    }
 
+    Serial.print("Connecting to MQTT broker at ");
+    Serial.print(brokerIpStore());
+    Serial.print("...");
 
-      // First valid sensor reading
-      if (!autoStateInitialized) {
+    String clientId = "VentTwin-ESP32-";
+    clientId += String((uint32_t)ESP.getEfuseMac(), HEX);
 
-        autoStateInitialized = true;
+    bool connected;
+    if (String(MQTT_USERNAME).length() > 0) {
+      connected = client().connect(
+        clientId.c_str(),
+        MQTT_USERNAME,
+        MQTT_PASSWORD
+      );
+    } else {
+      connected = client().connect(clientId.c_str());
+    }
 
-        if (!manualOverride) {
-          Serial.println(autoFanState ? "Automatic Control: Fan ON"
-                                      : "Automatic Control: Fan OFF");
-          setFan(autoFanState);
-        }
-
-      }
-
-      // Automatic state changed -> return control to automatic mode
-      else if (autoFanState != previousAutoState) {
-
-        Serial.println("Hysteresis threshold crossed!");
-
-        manualOverride = false;
-        resumeTimerActive = false;   // cancel pending resume
-
-        if (autoFanState) {
-          Serial.println("Temp > 30 C or Humidity > 70 %");
-          Serial.println("Automatic Control: Fan ON");
-        }
-        else {
-          Serial.println("Temp <= 29 C and Humidity <= 65 %");
-          Serial.println("Automatic Control: Fan OFF");
-        }
-
-        setFan(autoFanState);
-
-      }
-
-      // Normal automatic operation
-      else if (!manualOverride) {
-
-        if (fanOn != autoFanState) {
-          Serial.println(autoFanState ? "Automatic Control: Fan ON"
-                                      : "Automatic Control: Fan OFF");
-          setFan(autoFanState);
-        }
-
-      }
-
-      if (resumeTimerActive) {
-        unsigned long elapsed = millis() - resumeTimerStart;
-        unsigned long remaining = (elapsed < FAN_RESUME_DELAY_MS)
-                                  ? (FAN_RESUME_DELAY_MS - elapsed) / 1000
-                                  : 0;
-        Serial.print("Fan paused, resumes in ~");
-        Serial.print(remaining);
-        Serial.println(" s");
-      }
-      else if (manualOverride) {
-        Serial.println("Manual Override: ACTIVE");
-      }
-      else {
-        Serial.println("Control Mode: AUTOMATIC");
-      }
-      const char* modeText =
-    resumeTimerActive ? "PAUSED" :
-    manualOverride ? "MANUAL" : "AUTOMATIC";
-
-VentTwinMQTT::publishTelemetry(
-    temperature,
-    humidity,
-    fanOn ? "ON" : "OFF",
-    buttonText(),
-    modeText
-);
+    if (connected) {
+      Serial.println(" connected!");
+    } else {
+      Serial.print(" failed, MQTT state = ");
+      Serial.println(client().state());
+      brokerFoundStore() = false; // Re-scan next cycle if IP changed or broker moved
     }
   }
-}
+
+  inline void loop() {
+    connectIfNeeded();
+
+    if (client().connected()) {
+      client().loop();
+    }
+  }
+
+  inline bool publishTelemetry(
+    float temperature,
+    float humidity,
+    bool fanOn,
+    const char* buttonStatus,
+    const char* controlMode
+  ) {
+    if (!client().connected()) {
+      Serial.println("MQTT not connected: telemetry not published");
+      return false;
+    }
+
+    char payload[256];
+
+    snprintf(
+      payload,
+      sizeof(payload),
+      "{\"temperature\":%.1f,\"humidity\":%.1f,"
+      "\"fan\":\"%s\",\"button\":\"%s\",\"mode\":\"%s\"}",
+      temperature,
+      humidity,
+      fanOn ? "ON" : "OFF",
+      buttonStatus,
+      controlMode
+    );
+
+    bool success = client().publish(MQTT_TOPIC, payload);
+
+    if (success) {
+      Serial.print("MQTT published: ");
+      Serial.println(payload);
+    } else {
+      Serial.println("MQTT publish failed");
+    }
+
+    return success;
+  }
+
+} // namespace VentTwinMQTT
