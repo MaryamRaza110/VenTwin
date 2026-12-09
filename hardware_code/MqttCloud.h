@@ -207,6 +207,9 @@ namespace VentTwinMQTT {
     Serial.println();
     Serial.println("=== VentTwin Wi-Fi & MQTT Setup ===");
 
+    ssidStore() = readSerialLine("Enter Wi-Fi SSID: ", false);
+    passwordStore() = readSerialLine("Enter Wi-Fi Password: ", true);
+
     Serial.print("Connecting to Wi-Fi \"");
     Serial.print(ssidStore());
     Serial.println("\"...");
@@ -222,15 +225,6 @@ namespace VentTwinMQTT {
       Serial.print(".");
       attempts++;
     }
-
-    Serial.print("\nWiFi Status Code: ");
-Serial.println(WiFi.status());
-
-Serial.print("SSID received: ");
-Serial.println(ssidStore());
-
-Serial.print("Password length: ");
-Serial.println(passwordStore().length());
 
     if (WiFi.status() != WL_CONNECTED) {
       Serial.println();
