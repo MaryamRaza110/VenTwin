@@ -6,6 +6,7 @@ import 'home.dart';
 import 'stats.dart';
 import 'profile.dart';
 import 'navigation.dart';
+import 'mqtt_service.dart';
 import 'main.dart' show VenTwinDatabase;
 
 class DashboardShell extends StatefulWidget {
@@ -20,10 +21,13 @@ class _DashboardShellState extends State<DashboardShell> {
 
   bool _wifiDialogShown = false;
 
-  final List<Widget> _screens = const [
-    VenTwinDashboardScreen(),
-    StatsScreen(),
-    ProfileScreen(),
+  // One shared MQTT connection for Home and Stats.
+  late final MqttService _mqtt = MqttService();
+
+  late final List<Widget> _screens = [
+    VenTwinDashboardScreen(mqtt: _mqtt),
+    StatsScreen(mqtt: _mqtt),
+    const ProfileScreen(),
   ];
 
   @override
@@ -76,7 +80,6 @@ class _DashboardShellState extends State<DashboardShell> {
 
   Future<void> _switchToNormalWiFi() async {
     try {
-      // Retrieve the saved Wi-Fi details from SQLite.
       final details =
           await VenTwinDatabase.instance.getSetupDetails();
 
@@ -134,6 +137,13 @@ class _DashboardShellState extends State<DashboardShell> {
     setState(() {
       _selectedIndex = index;
     });
+  }
+
+  @override
+  void dispose() {
+    // DashboardShell owns and closes the shared MQTT connection.
+    _mqtt.dispose();
+    super.dispose();
   }
 
   @override

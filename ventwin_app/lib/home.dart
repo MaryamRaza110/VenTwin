@@ -5,7 +5,12 @@ import 'package:flutter/material.dart';
 import 'mqtt_service.dart';
 
 class VenTwinDashboardScreen extends StatefulWidget {
-  const VenTwinDashboardScreen({super.key});
+  final MqttService mqtt;
+
+  const VenTwinDashboardScreen({
+    super.key,
+    required this.mqtt,
+  });
 
   @override
   State<VenTwinDashboardScreen> createState() =>
@@ -16,7 +21,7 @@ class _VenTwinDashboardScreenState
     extends State<VenTwinDashboardScreen>
     with SingleTickerProviderStateMixin {
 
-  final MqttService _mqtt = MqttService();
+  late final MqttService _mqtt = widget.mqtt;
 
   bool _isConnected = false;
   bool _isFanOn = false;
@@ -224,7 +229,7 @@ class _VenTwinDashboardScreenState
   void dispose() {
     _mqttRetryTimer?.cancel();
     _telemetrySubscription?.cancel();
-    _mqtt.dispose();
+    
     _fanController.dispose();
 
     super.dispose();

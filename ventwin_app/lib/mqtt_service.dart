@@ -45,7 +45,7 @@ class MqttService {
       client.logging(on: true);
       client.secure = true;
       client.keepAlivePeriod = 30;
-      client.autoReconnect = true;
+      client.autoReconnect = false;
 
       client.connectionMessage = MqttConnectMessage()
           .withClientIdentifier(clientId)

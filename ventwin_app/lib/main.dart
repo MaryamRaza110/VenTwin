@@ -915,4 +915,3 @@ class VenTwinDatabase {
     _database = null;
   }
 }
-

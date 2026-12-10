@@ -1,52 +1,324 @@
+import 'dart:async';
 import 'dart:math' as math;
-import 'package:flutter/material.dart';
 
+import 'package:flutter/material.dart';
+import 'mqtt_service.dart';
 
 class StatsScreen extends StatefulWidget {
-  const StatsScreen({super.key});
+  final MqttService mqtt;
+
+  const StatsScreen({
+    super.key,
+    required this.mqtt,
+  });
 
   @override
   State<StatsScreen> createState() => _StatsScreenState();
 }
 
 class _StatsScreenState extends State<StatsScreen> {
-  bool _isConnected = true;
-  int _selectedRangeIndex = 0; // 0: 24H, 1: 7D, 2: 30D
+  bool _isConnected = false;
+  int _selectedRangeIndex = 0;
+
+  Timer? _refreshTimer;
 
   static const _ranges = ['24H', '7D', '30D'];
 
-  static const _rangeData = {
-    0: _StatsRangeData(
-      avgTempLabel: '29.8 °C',
-      avgHumidityLabel: '65%',
-      totalRuntimeLabel: '6h 40m',
-      xLabels: ['00:00', '04:00', '08:00', '12:00', '16:00', '20:00'],
-      // Normalized 0.0..1.0 across chart height (temp left axis: 25°C..35°C)
-      tempPoints: [0.36, 0.33, 0.24, 0.56, 0.62, 0.42],
-      // Normalized 0.0..1.0 across chart height (humidity right axis: 50%..80%)
-      humidityPoints: [0.56, 0.50, 0.34, 0.41, 0.50, 0.72],
-      // Normalized 0.0..1.0 across bar chart height (0h..6h)
-      barValues: [0.50, 0.80, 0.43, 0.86, 0.62, 0.92, 0.73],
-    ),
-    1: _StatsRangeData(
-      avgTempLabel: '29.4 °C',
-      avgHumidityLabel: '63%',
-      totalRuntimeLabel: '38h 15m',
-      xLabels: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'],
-      tempPoints: [0.40, 0.48, 0.35, 0.52, 0.46, 0.58, 0.44],
-      humidityPoints: [0.60, 0.52, 0.45, 0.48, 0.55, 0.64, 0.58],
-      barValues: [0.54, 0.78, 0.46, 0.84, 0.65, 0.90, 0.70],
-    ),
-    2: _StatsRangeData(
-      avgTempLabel: '28.9 °C',
-      avgHumidityLabel: '61%',
-      totalRuntimeLabel: '162h 50m',
-      xLabels: ['W1', 'W2', 'W3', 'W4', 'W5', 'Now'],
-      tempPoints: [0.32, 0.42, 0.50, 0.45, 0.55, 0.43],
-      humidityPoints: [0.52, 0.48, 0.40, 0.46, 0.54, 0.62],
-      barValues: [0.60, 0.74, 0.55, 0.82, 0.68, 0.88, 0.75],
-    ),
-  };
+  late final StreamSubscription<Map<String, dynamic>>
+      _mqttSubscription;
+
+  final List<_TelemetrySample> _samples = [];
+  final List<_FanEvent> _fanEvents = [];
+
+  bool? _lastFanState;
+
+  @override
+void initState() {
+  super.initState();
+
+  _isConnected = widget.mqtt.isConnected;
+
+  // Listen to MQTT telemetry.
+  _mqttSubscription =
+      widget.mqtt.dataStream.listen(_handleTelemetry);
+
+  // Refresh the Stats screen every 10 seconds.
+  _refreshTimer = Timer.periodic(
+    const Duration(seconds: 10),
+    (timer) {
+      if (!mounted) return;
+
+      setState(() {
+        _isConnected = widget.mqtt.isConnected;
+      });
+    },
+  );
+}
+
+  void _handleTelemetry(Map<String, dynamic> data) {
+    final temperature =
+        double.tryParse(data['temperature']?.toString() ?? '');
+
+    final humidity =
+        double.tryParse(data['humidity']?.toString() ?? '');
+
+    final fanValue = data['fan']?.toString().toUpperCase();
+    final fanIsOn = fanValue == 'ON' || fanValue == 'TRUE';
+
+    final now = DateTime.now();
+
+    if (temperature != null && humidity != null) {
+      _samples.add(
+        _TelemetrySample(
+          time: now,
+          temperature: temperature,
+          humidity: humidity,
+        ),
+      );
+    }
+
+    // Record the initial fan state and every subsequent change.
+    if (_lastFanState == null || _lastFanState != fanIsOn) {
+      _fanEvents.add(
+        _FanEvent(
+          time: now,
+          isOn: fanIsOn,
+        ),
+      );
+
+      _lastFanState = fanIsOn;
+    }
+
+    if (!mounted) return;
+
+    setState(() {
+      _isConnected = widget.mqtt.isConnected;
+    });
+  }
+
+  @override
+void dispose() {
+  _refreshTimer?.cancel();
+  _mqttSubscription.cancel();
+
+  super.dispose();
+}
+
+  Duration _runtimeBetween(DateTime start, DateTime end) {
+    if (end.isBefore(start)) return Duration.zero;
+
+    bool isOn = false;
+    DateTime cursor = start;
+    Duration total = Duration.zero;
+
+    for (final event in _fanEvents) {
+      if (event.time.isAfter(end)) break;
+
+      if (!event.time.isAfter(start)) {
+        isOn = event.isOn;
+        continue;
+      }
+
+      if (isOn) {
+        total += event.time.difference(cursor);
+      }
+
+      cursor = event.time;
+      isOn = event.isOn;
+    }
+
+    if (isOn) {
+      total += end.difference(cursor);
+    }
+
+    return total;
+  }
+
+  String _formatDuration(Duration duration) {
+    final totalMinutes = duration.inMinutes;
+    final hours = totalMinutes ~/ 60;
+    final minutes = totalMinutes % 60;
+
+    if (hours == 0) return '${minutes}m';
+
+    return '${hours}h ${minutes}m';
+  }
+
+  String _weekdayLabel(DateTime date) {
+    const days = [
+      'Mon',
+      'Tue',
+      'Wed',
+      'Thu',
+      'Fri',
+      'Sat',
+      'Sun',
+    ];
+
+    return days[date.weekday - 1];
+  }
+
+  List<double> _buildAveragePoints(
+    List<_TelemetrySample> samples,
+    DateTime start,
+    DateTime end,
+    int bucketCount,
+    bool temperature,
+  ) {
+    final sums = List<double>.filled(bucketCount, 0);
+    final counts = List<int>.filled(bucketCount, 0);
+
+    final totalSeconds =
+        end.difference(start).inMilliseconds / 1000;
+
+    if (totalSeconds <= 0) {
+      return List<double>.filled(bucketCount, 0.5);
+    }
+
+    for (final sample in samples) {
+      final seconds =
+          sample.time.difference(start).inMilliseconds / 1000;
+
+      final index =
+          (seconds / totalSeconds * bucketCount).floor();
+
+      if (index < 0 || index >= bucketCount) continue;
+
+      sums[index] += temperature
+          ? sample.temperature
+          : sample.humidity;
+
+      counts[index]++;
+    }
+
+    return List.generate(bucketCount, (index) {
+      if (counts[index] == 0) return 0.5;
+
+      final average = sums[index] / counts[index];
+
+      if (temperature) {
+        // Temperature chart axis: 25°C to 35°C.
+        return ((average - 25) / 10)
+            .clamp(0.05, 0.95)
+            .toDouble();
+      }
+
+      // Humidity chart axis: 50% to 80%.
+      return ((average - 50) / 30)
+          .clamp(0.05, 0.95)
+          .toDouble();
+    });
+  }
+
+  _StatsRangeData _buildRangeData() {
+    final now = DateTime.now();
+
+    final rangeDuration = switch (_selectedRangeIndex) {
+      0 => const Duration(hours: 24),
+      1 => const Duration(days: 7),
+      _ => const Duration(days: 30),
+    };
+
+    final start = now.subtract(rangeDuration);
+
+    final rangeSamples = _samples.where((sample) {
+      return !sample.time.isBefore(start) &&
+          !sample.time.isAfter(now);
+    }).toList();
+
+    double averageTemperature = 0;
+    double averageHumidity = 0;
+
+    if (rangeSamples.isNotEmpty) {
+      averageTemperature = rangeSamples
+              .map((sample) => sample.temperature)
+              .reduce((a, b) => a + b) /
+          rangeSamples.length;
+
+      averageHumidity = rangeSamples
+              .map((sample) => sample.humidity)
+              .reduce((a, b) => a + b) /
+          rangeSamples.length;
+    }
+
+    final pointCount = _selectedRangeIndex == 1 ? 7 : 6;
+
+    final tempPoints = _buildAveragePoints(
+      rangeSamples,
+      start,
+      now,
+      pointCount,
+      true,
+    );
+
+    final humidityPoints = _buildAveragePoints(
+      rangeSamples,
+      start,
+      now,
+      pointCount,
+      false,
+    );
+
+    final bucketDuration = Duration(
+      milliseconds: rangeDuration.inMilliseconds ~/ 7,
+    );
+
+    final barValues = List.generate(7, (index) {
+      final bucketStart = start.add(
+        Duration(
+          milliseconds: bucketDuration.inMilliseconds * index,
+        ),
+      );
+
+      final bucketEnd = index == 6
+          ? now
+          : bucketStart.add(bucketDuration);
+
+      final runtime = _runtimeBetween(bucketStart, bucketEnd);
+
+      final possibleMinutes =
+          bucketEnd.difference(bucketStart).inMinutes;
+
+      if (possibleMinutes <= 0) return 0.0;
+
+      return (runtime.inMinutes / possibleMinutes)
+          .clamp(0.0, 1.0)
+          .toDouble();
+    });
+
+    final xLabels = switch (_selectedRangeIndex) {
+      0 => ['-24h', '-20h', '-16h', '-12h', '-8h', 'Now'],
+      1 => List.generate(7, (i) {
+          return _weekdayLabel(start.add(Duration(days: i)));
+        }),
+      _ => ['W1', 'W2', 'W3', 'W4', 'W5', 'Now'],
+    };
+
+    final runtimeLabels = switch (_selectedRangeIndex) {
+      0 => ['00', '04', '08', '12', '16', '20', 'Now'],
+      1 => List.generate(7, (i) {
+          return _weekdayLabel(start.add(Duration(days: i)));
+        }),
+      _ => ['W1', 'W2', 'W3', 'W4', 'W5', 'W6', 'Now'],
+    };
+
+    return _StatsRangeData(
+      avgTempLabel: rangeSamples.isEmpty
+          ? '-- °C'
+          : '${averageTemperature.toStringAsFixed(1)} °C',
+      avgHumidityLabel: rangeSamples.isEmpty
+          ? '--%'
+          : '${averageHumidity.toStringAsFixed(0)}%',
+      totalRuntimeLabel: _formatDuration(
+        _runtimeBetween(start, now),
+      ),
+      xLabels: xLabels,
+      runtimeLabels: runtimeLabels,
+      tempPoints: tempPoints,
+      humidityPoints: humidityPoints,
+      barValues: barValues,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -56,7 +328,7 @@ class _StatsScreenState extends State<StatsScreen> {
     const greenBadgeBg = Color(0xFFDFF3E3);
     const activeBlue = Color(0xFF2864CC);
 
-    final current = _rangeData[_selectedRangeIndex]!;
+    final current = _buildRangeData();
 
     return Scaffold(
       backgroundColor: const Color(0xFFF6F9FE),
@@ -112,59 +384,54 @@ class _StatsScreenState extends State<StatsScreen> {
                             ),
                           ),
                           const SizedBox(width: 8),
-                          GestureDetector(
-                            onTap: () {
-                              setState(() => _isConnected = !_isConnected);
-                            },
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 9,
-                              ),
-                              decoration: BoxDecoration(
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 9,
+                            ),
+                            decoration: BoxDecoration(
+                              color: _isConnected
+                                  ? greenBadgeBg
+                                  : const Color(0xFFFEE2E2),
+                              borderRadius: BorderRadius.circular(24),
+                              border: Border.all(
                                 color: _isConnected
-                                    ? greenBadgeBg
-                                    : const Color(0xFFFEE2E2),
-                                borderRadius: BorderRadius.circular(24),
-                                border: Border.all(
-                                  color: _isConnected
-                                      ? const Color(0xFFC7E7CE)
-                                      : const Color(0xFFFECACA),
+                                    ? const Color(0xFFC7E7CE)
+                                    : const Color(0xFFFECACA),
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 9,
+                                  height: 9,
+                                  decoration: BoxDecoration(
+                                    color: _isConnected
+                                        ? greenDot
+                                        : const Color(0xFFDC2626),
+                                    shape: BoxShape.circle,
+                                  ),
                                 ),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Container(
-                                    width: 9,
-                                    height: 9,
-                                    decoration: BoxDecoration(
-                                      color: _isConnected
-                                          ? greenDot
-                                          : const Color(0xFFDC2626),
-                                      shape: BoxShape.circle,
-                                    ),
+                                const SizedBox(width: 7),
+                                Text(
+                                  _isConnected ? 'Connected' : 'Offline',
+                                  style: TextStyle(
+                                    fontSize: 15,
+                                    fontWeight: FontWeight.w500,
+                                    color: _isConnected
+                                        ? navyColor
+                                        : const Color(0xFF991B1B),
                                   ),
-                                  const SizedBox(width: 7),
-                                  Text(
-                                    _isConnected ? 'Connected' : 'Offline',
-                                    style: TextStyle(
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w500,
-                                      color: _isConnected
-                                          ? navyColor
-                                          : const Color(0xFF991B1B),
-                                    ),
-                                  ),
-                                ],
-                              ),
+                                ),
+                              ],
                             ),
                           ),
                         ],
                       ),
                       const SizedBox(height: 16),
 
-                      // 24H / 7D / 30D Segmented Selector
+                      // 24H / 7D / 30D Selector
                       Container(
                         padding: const EdgeInsets.all(3),
                         decoration: BoxDecoration(
@@ -173,14 +440,19 @@ class _StatsScreenState extends State<StatsScreen> {
                         ),
                         child: Row(
                           children: List.generate(_ranges.length, (index) {
-                            final isSelected = _selectedRangeIndex == index;
+                            final isSelected =
+                                _selectedRangeIndex == index;
+
                             return Expanded(
                               child: GestureDetector(
                                 onTap: () {
-                                  setState(() => _selectedRangeIndex = index);
+                                  setState(() {
+                                    _selectedRangeIndex = index;
+                                  });
                                 },
                                 child: AnimatedContainer(
-                                  duration: const Duration(milliseconds: 180),
+                                  duration:
+                                      const Duration(milliseconds: 180),
                                   padding: const EdgeInsets.symmetric(
                                     vertical: 10,
                                   ),
@@ -192,8 +464,9 @@ class _StatsScreenState extends State<StatsScreen> {
                                     boxShadow: isSelected
                                         ? [
                                             BoxShadow(
-                                              color: activeBlue
-                                                  .withValues(alpha: 0.25),
+                                              color: activeBlue.withValues(
+                                                alpha: 0.25,
+                                              ),
                                               blurRadius: 8,
                                               offset: const Offset(0, 3),
                                             ),
@@ -227,7 +500,8 @@ class _StatsScreenState extends State<StatsScreen> {
                           borderRadius: BorderRadius.circular(22),
                           boxShadow: [
                             BoxShadow(
-                              color: const Color(0xFF1A3B6E).withValues(alpha: 0.06),
+                              color: const Color(0xFF1A3B6E)
+                                  .withValues(alpha: 0.06),
                               blurRadius: 16,
                               offset: const Offset(0, 6),
                             ),
@@ -268,13 +542,15 @@ class _StatsScreenState extends State<StatsScreen> {
                             SizedBox(
                               height: 148,
                               child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                crossAxisAlignment:
+                                    CrossAxisAlignment.stretch,
                                 children: [
-                                  // Left Temp Axis
+                                  // Left Temperature Axis
                                   Column(
                                     mainAxisAlignment:
                                         MainAxisAlignment.spaceBetween,
-                                    crossAxisAlignment: CrossAxisAlignment.end,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.end,
                                     children: const [
                                       Text(
                                         '35°C',
@@ -300,6 +576,7 @@ class _StatsScreenState extends State<StatsScreen> {
                                     ],
                                   ),
                                   const SizedBox(width: 8),
+
                                   // Chart Area + X Labels
                                   Expanded(
                                     child: Column(
@@ -318,27 +595,29 @@ class _StatsScreenState extends State<StatsScreen> {
                                         Row(
                                           mainAxisAlignment:
                                               MainAxisAlignment.spaceBetween,
-                                          children: current.xLabels
-                                              .map(
-                                                (label) => Text(
-                                                  label,
-                                                  style: const TextStyle(
-                                                    fontSize: 12,
-                                                    color: mutedText,
-                                                  ),
+                                          children: current.xLabels.map(
+                                            (label) {
+                                              return Text(
+                                                label,
+                                                style: const TextStyle(
+                                                  fontSize: 12,
+                                                  color: mutedText,
                                                 ),
-                                              )
-                                              .toList(),
+                                              );
+                                            },
+                                          ).toList(),
                                         ),
                                       ],
                                     ),
                                   ),
                                   const SizedBox(width: 8),
+
                                   // Right Humidity Axis
                                   Column(
                                     mainAxisAlignment:
                                         MainAxisAlignment.spaceBetween,
-                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
                                     children: const [
                                       Text(
                                         '80%',
@@ -379,7 +658,8 @@ class _StatsScreenState extends State<StatsScreen> {
                           borderRadius: BorderRadius.circular(22),
                           boxShadow: [
                             BoxShadow(
-                              color: const Color(0xFF1A3B6E).withValues(alpha: 0.06),
+                              color: const Color(0xFF1A3B6E)
+                                  .withValues(alpha: 0.06),
                               blurRadius: 16,
                               offset: const Offset(0, 6),
                             ),
@@ -401,12 +681,14 @@ class _StatsScreenState extends State<StatsScreen> {
                             SizedBox(
                               height: 152,
                               child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                crossAxisAlignment:
+                                    CrossAxisAlignment.stretch,
                                 children: [
                                   Column(
                                     mainAxisAlignment:
                                         MainAxisAlignment.spaceBetween,
-                                    crossAxisAlignment: CrossAxisAlignment.end,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.end,
                                     children: const [
                                       Text(
                                         '6h',
@@ -445,7 +727,8 @@ class _StatsScreenState extends State<StatsScreen> {
                                         Expanded(
                                           child: CustomPaint(
                                             size: Size.infinite,
-                                            painter: _RuntimeBarChartPainter(
+                                            painter:
+                                                _RuntimeBarChartPainter(
                                               values: current.barValues,
                                             ),
                                           ),
@@ -454,36 +737,18 @@ class _StatsScreenState extends State<StatsScreen> {
                                         Row(
                                           mainAxisAlignment:
                                               MainAxisAlignment.spaceAround,
-                                          children: const [
-                                            Text('Mon',
-                                                style: TextStyle(
-                                                    fontSize: 12,
-                                                    color: mutedText)),
-                                            Text('Tue',
-                                                style: TextStyle(
-                                                    fontSize: 12,
-                                                    color: mutedText)),
-                                            Text('Wed',
-                                                style: TextStyle(
-                                                    fontSize: 12,
-                                                    color: mutedText)),
-                                            Text('Thu',
-                                                style: TextStyle(
-                                                    fontSize: 12,
-                                                    color: mutedText)),
-                                            Text('Fri',
-                                                style: TextStyle(
-                                                    fontSize: 12,
-                                                    color: mutedText)),
-                                            Text('Sat',
-                                                style: TextStyle(
-                                                    fontSize: 12,
-                                                    color: mutedText)),
-                                            Text('Sun',
-                                                style: TextStyle(
-                                                    fontSize: 12,
-                                                    color: mutedText)),
-                                          ],
+                                          children:
+                                              current.runtimeLabels.map(
+                                            (label) {
+                                              return Text(
+                                                label,
+                                                style: const TextStyle(
+                                                  fontSize: 12,
+                                                  color: mutedText,
+                                                ),
+                                              );
+                                            },
+                                          ).toList(),
                                         ),
                                       ],
                                     ),
@@ -496,7 +761,7 @@ class _StatsScreenState extends State<StatsScreen> {
                       ),
                       const SizedBox(height: 14),
 
-                      // Bottom Summary Cards: Avg Temp & Total Runtime
+                      // Bottom Summary Cards
                       Row(
                         children: [
                           Expanded(
@@ -524,8 +789,6 @@ class _StatsScreenState extends State<StatsScreen> {
               ),
             ),
           ),
-
-          
         ],
       ),
     );
@@ -538,6 +801,7 @@ class _StatsRangeData {
     required this.avgHumidityLabel,
     required this.totalRuntimeLabel,
     required this.xLabels,
+    required this.runtimeLabels,
     required this.tempPoints,
     required this.humidityPoints,
     required this.barValues,
@@ -547,9 +811,32 @@ class _StatsRangeData {
   final String avgHumidityLabel;
   final String totalRuntimeLabel;
   final List<String> xLabels;
+  final List<String> runtimeLabels;
   final List<double> tempPoints;
   final List<double> humidityPoints;
   final List<double> barValues;
+}
+
+class _TelemetrySample {
+  const _TelemetrySample({
+    required this.time,
+    required this.temperature,
+    required this.humidity,
+  });
+
+  final DateTime time;
+  final double temperature;
+  final double humidity;
+}
+
+class _FanEvent {
+  const _FanEvent({
+    required this.time,
+    required this.isOn,
+  });
+
+  final DateTime time;
+  final bool isOn;
 }
 
 class _LegendItem extends StatelessWidget {
@@ -672,10 +959,10 @@ class _TrendsChartPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final w = size.width;
     final h = size.height;
+
     const red = Color(0xFFE55353);
     const blue = Color(0xFF3A7BE8);
 
-    // Subtle horizontal grid lines
     final gridPaint = Paint()
       ..color = const Color(0xFFE8EEF6)
       ..strokeWidth = 1;
@@ -686,61 +973,76 @@ class _TrendsChartPainter extends CustomPainter {
     }
 
     Path buildSmoothPath(List<double> pts) {
+      if (pts.isEmpty) return Path();
+
       final offsets = List.generate(pts.length, (i) {
-        final dx = pts.length == 1 ? w / 2 : (w * i) / (pts.length - 1);
+        final dx =
+            pts.length == 1 ? w / 2 : (w * i) / (pts.length - 1);
+
         final dy = h * (1.0 - pts[i].clamp(0.05, 0.95));
+
         return Offset(dx, dy);
       });
 
-      final path = Path()..moveTo(offsets.first.dx, offsets.first.dy);
+      final path = Path()
+        ..moveTo(offsets.first.dx, offsets.first.dy);
+
       for (int i = 0; i < offsets.length - 1; i++) {
         final p0 = offsets[i];
         final p1 = offsets[i + 1];
         final midX = (p0.dx + p1.dx) / 2;
+
         path.cubicTo(midX, p0.dy, midX, p1.dy, p1.dx, p1.dy);
       }
+
       return path;
     }
 
-    // Temperature area gradient + line
+    // Temperature area and line.
     final tempLine = buildSmoothPath(tempPoints);
-    final tempArea = Path.from(tempLine)
-      ..lineTo(w, h)
-      ..lineTo(0, h)
-      ..close();
 
-    canvas.drawPath(
-      tempArea,
-      Paint()
-        ..shader = LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [
-            red.withValues(alpha: 0.16),
-            red.withValues(alpha: 0.01),
-          ],
-        ).createShader(Rect.fromLTWH(0, 0, w, h)),
-    );
+    if (tempPoints.isNotEmpty) {
+      final tempArea = Path.from(tempLine)
+        ..lineTo(w, h)
+        ..lineTo(0, h)
+        ..close();
 
-    canvas.drawPath(
-      tempLine,
-      Paint()
-        ..color = red
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.6
-        ..strokeCap = StrokeCap.round,
-    );
+      canvas.drawPath(
+        tempArea,
+        Paint()
+          ..shader = LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [
+              red.withValues(alpha: 0.16),
+              red.withValues(alpha: 0.01),
+            ],
+          ).createShader(Rect.fromLTWH(0, 0, w, h)),
+      );
 
-    // Humidity line
-    final humidityLine = buildSmoothPath(humidityPoints);
-    canvas.drawPath(
-      humidityLine,
-      Paint()
-        ..color = blue
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.6
-        ..strokeCap = StrokeCap.round,
-    );
+      canvas.drawPath(
+        tempLine,
+        Paint()
+          ..color = red
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.6
+          ..strokeCap = StrokeCap.round,
+      );
+    }
+
+    // Humidity line.
+    if (humidityPoints.isNotEmpty) {
+      final humidityLine = buildSmoothPath(humidityPoints);
+
+      canvas.drawPath(
+        humidityLine,
+        Paint()
+          ..color = blue
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.6
+          ..strokeCap = StrokeCap.round,
+      );
+    }
   }
 
   @override
@@ -759,9 +1061,9 @@ class _RuntimeBarChartPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final w = size.width;
     final h = size.height;
+
     const barBlue = Color(0xFF2864CC);
 
-    // Horizontal grid lines
     final gridPaint = Paint()
       ..color = const Color(0xFFE8EEF6)
       ..strokeWidth = 1;
@@ -777,7 +1079,7 @@ class _RuntimeBarChartPainter extends CustomPainter {
     final barWidth = math.min(28.0, slotWidth * 0.52);
 
     for (int i = 0; i < values.length; i++) {
-      final ratio = values[i].clamp(0.05, 1.0);
+      final ratio = values[i].clamp(0.0, 1.0);
       final barHeight = h * ratio;
       final left = i * slotWidth + (slotWidth - barWidth) / 2;
       final top = h - barHeight;
@@ -816,6 +1118,7 @@ class _ThermometerPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final w = size.width;
     final h = size.height;
+
     const red = Color(0xFFE04848);
 
     final outlinePaint = Paint()
@@ -833,25 +1136,32 @@ class _ThermometerPainter extends CustomPainter {
       w * 0.28,
       Paint()..color = Colors.white,
     );
+
     canvas.drawRRect(stemRect, Paint()..color = Colors.white);
     canvas.drawRRect(stemRect, outlinePaint);
-    canvas.drawCircle(Offset(w * 0.44, h * 0.74), w * 0.28, outlinePaint);
+
+    canvas.drawCircle(
+      Offset(w * 0.44, h * 0.74),
+      w * 0.28,
+      outlinePaint,
+    );
 
     canvas.drawCircle(
       Offset(w * 0.44, h * 0.74),
       w * 0.18,
       Paint()..color = red,
     );
+
     canvas.drawRect(
       Rect.fromLTWH(w * 0.38, h * 0.44, w * 0.12, h * 0.30),
       Paint()..color = red,
     );
 
-    // Tick marks on right
     final tickPaint = Paint()
       ..color = red
       ..strokeWidth = 2.0
       ..strokeCap = StrokeCap.round;
+
     for (final yRatio in [0.22, 0.36, 0.50]) {
       canvas.drawLine(
         Offset(w * 0.68, h * yRatio),
@@ -883,11 +1193,13 @@ class _RuntimeTimerPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final w = size.width;
     final h = size.height;
+
     const blue = Color(0xFF2864CC);
+
     final center = Offset(w * 0.52, h * 0.56);
     final radius = math.min(w, h) * 0.36;
 
-    // Top crown & button
+    // Top crown and button.
     canvas.drawLine(
       Offset(center.dx, center.dy - radius - 2),
       Offset(center.dx, center.dy - radius - 7),
@@ -896,6 +1208,7 @@ class _RuntimeTimerPainter extends CustomPainter {
         ..strokeWidth = 2.6
         ..strokeCap = StrokeCap.round,
     );
+
     canvas.drawRRect(
       RRect.fromRectAndRadius(
         Rect.fromCenter(
@@ -908,7 +1221,7 @@ class _RuntimeTimerPainter extends CustomPainter {
       Paint()..color = blue,
     );
 
-    // Outer circle
+    // Outer circle.
     canvas.drawCircle(
       center,
       radius,
@@ -916,6 +1229,7 @@ class _RuntimeTimerPainter extends CustomPainter {
         ..color = blue.withValues(alpha: 0.12)
         ..style = PaintingStyle.fill,
     );
+
     canvas.drawCircle(
       center,
       radius,
@@ -925,7 +1239,7 @@ class _RuntimeTimerPainter extends CustomPainter {
         ..strokeWidth = 2.6,
     );
 
-    // Clock hands
+    // Clock hands.
     canvas.drawLine(
       center,
       Offset(center.dx, center.dy - radius * 0.55),
@@ -934,9 +1248,13 @@ class _RuntimeTimerPainter extends CustomPainter {
         ..strokeWidth = 2.4
         ..strokeCap = StrokeCap.round,
     );
+
     canvas.drawLine(
       center,
-      Offset(center.dx + radius * 0.45, center.dy + radius * 0.15),
+      Offset(
+        center.dx + radius * 0.45,
+        center.dy + radius * 0.15,
+      ),
       Paint()
         ..color = blue
         ..strokeWidth = 2.4
@@ -947,7 +1265,6 @@ class _RuntimeTimerPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
-
 
 class _MiniBrandMark extends StatelessWidget {
   const _MiniBrandMark({this.size = 62});
@@ -970,10 +1287,12 @@ class _MiniBrandPainter extends CustomPainter {
     const navy = Color(0xFF0E3460);
     const blue = Color(0xFF2D6CE2);
     const green = Color(0xFF6BB13E);
+
     final w = size.width;
     final h = size.height;
 
     final wifiCenter = Offset(w * 0.72, h * 0.32);
+
     final wifiPaint = Paint()
       ..color = blue
       ..style = PaintingStyle.stroke
@@ -982,7 +1301,10 @@ class _MiniBrandPainter extends CustomPainter {
 
     for (int i = 1; i <= 3; i++) {
       canvas.drawArc(
-        Rect.fromCircle(center: wifiCenter, radius: w * 0.065 * i),
+        Rect.fromCircle(
+          center: wifiCenter,
+          radius: w * 0.065 * i,
+        ),
         -math.pi * 0.42,
         math.pi * 0.48,
         false,
@@ -996,9 +1318,19 @@ class _MiniBrandPainter extends CustomPainter {
       ..lineTo(w * 0.16, h * 0.34)
       ..lineTo(w * 0.22, h * 0.39)
       ..lineTo(w * 0.22, h * 0.76)
-      ..quadraticBezierTo(w * 0.22, h * 0.84, w * 0.30, h * 0.84)
+      ..quadraticBezierTo(
+        w * 0.22,
+        h * 0.84,
+        w * 0.30,
+        h * 0.84,
+      )
       ..lineTo(w * 0.68, h * 0.84)
-      ..quadraticBezierTo(w * 0.76, h * 0.84, w * 0.76, h * 0.76)
+      ..quadraticBezierTo(
+        w * 0.76,
+        h * 0.84,
+        w * 0.76,
+        h * 0.76,
+      )
       ..lineTo(w * 0.76, h * 0.45);
 
     canvas.drawPath(
@@ -1013,30 +1345,66 @@ class _MiniBrandPainter extends CustomPainter {
 
     final fanCenter = Offset(w * 0.48, h * 0.54);
     final fanPaint = Paint()..color = navy;
+
     for (int i = 0; i < 4; i++) {
       canvas.save();
       canvas.translate(fanCenter.dx, fanCenter.dy);
       canvas.rotate(i * math.pi / 2 + 0.25);
+
       final blade = Path()
         ..moveTo(0, -w * 0.02)
-        ..cubicTo(w * 0.03, -w * 0.15, w * 0.14, -w * 0.14, w * 0.12, -w * 0.03)
-        ..cubicTo(w * 0.10, w * 0.02, w * 0.03, w * 0.02, 0, 0)
+        ..cubicTo(
+          w * 0.03,
+          -w * 0.15,
+          w * 0.14,
+          -w * 0.14,
+          w * 0.12,
+          -w * 0.03,
+        )
+        ..cubicTo(
+          w * 0.10,
+          w * 0.02,
+          w * 0.03,
+          w * 0.02,
+          0,
+          0,
+        )
         ..close();
+
       canvas.drawPath(blade, fanPaint);
       canvas.restore();
     }
+
     canvas.drawCircle(fanCenter, w * 0.032, fanPaint);
 
-    final leafRect = Rect.fromLTWH(w * 0.56, h * 0.62, w * 0.30, h * 0.26);
+    final leafRect = Rect.fromLTWH(
+      w * 0.56,
+      h * 0.62,
+      w * 0.30,
+      h * 0.26,
+    );
+
     canvas.save();
     canvas.translate(leafRect.center.dx, leafRect.center.dy);
     canvas.rotate(-0.45);
     canvas.translate(-leafRect.center.dx, -leafRect.center.dy);
+
     final leafPath = Path()
       ..moveTo(leafRect.left, leafRect.center.dy)
-      ..quadraticBezierTo(leafRect.center.dx, leafRect.top - h * 0.03, leafRect.right, leafRect.center.dy)
-      ..quadraticBezierTo(leafRect.center.dx, leafRect.bottom + h * 0.03, leafRect.left, leafRect.center.dy)
+      ..quadraticBezierTo(
+        leafRect.center.dx,
+        leafRect.top - h * 0.03,
+        leafRect.right,
+        leafRect.center.dy,
+      )
+      ..quadraticBezierTo(
+        leafRect.center.dx,
+        leafRect.bottom + h * 0.03,
+        leafRect.left,
+        leafRect.center.dy,
+      )
       ..close();
+
     canvas.drawPath(leafPath, Paint()..color = green);
     canvas.restore();
   }
@@ -1054,17 +1422,39 @@ class _StatsBackgroundPainter extends CustomPainter {
     final topArc = Path()
       ..moveTo(0, 0)
       ..lineTo(w * 0.52, 0)
-      ..cubicTo(w * 0.42, h * 0.12, w * 0.16, h * 0.14, 0, h * 0.24)
+      ..cubicTo(
+        w * 0.42,
+        h * 0.12,
+        w * 0.16,
+        h * 0.14,
+        0,
+        h * 0.24,
+      )
       ..close();
-    canvas.drawPath(topArc, Paint()..color = const Color(0xFFE7EFFC));
+
+    canvas.drawPath(
+      topArc,
+      Paint()..color = const Color(0xFFE7EFFC),
+    );
 
     final bottomWave = Path()
       ..moveTo(0, h * 0.86)
-      ..cubicTo(w * 0.34, h * 0.83, w * 0.68, h * 0.89, w, h * 0.85)
+      ..cubicTo(
+        w * 0.34,
+        h * 0.83,
+        w * 0.68,
+        h * 0.89,
+        w,
+        h * 0.85,
+      )
       ..lineTo(w, h)
       ..lineTo(0, h)
       ..close();
-    canvas.drawPath(bottomWave, Paint()..color = const Color(0xFFDCEAFB));
+
+    canvas.drawPath(
+      bottomWave,
+      Paint()..color = const Color(0xFFDCEAFB),
+    );
   }
 
   @override
