@@ -43,7 +43,18 @@ String _controlMode = 'AUTOMATIC';
 
   Future<void> _connectMqtt() async {
   try {
-    await _mqtt.connect('192.168.1.3');
+    final connected = await _mqtt.connect();
+
+if (!mounted) return;
+
+setState(() {
+  _isConnected = connected;
+});
+
+if (!connected) {
+  print('Flutter could not connect to mqtty.');
+  return;
+}
 
     if (!mounted) return;
 

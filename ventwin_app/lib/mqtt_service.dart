@@ -9,125 +9,118 @@ class MqttService {
   late MqttServerClient client;
 
   bool isConnected = false;
+  bool _clientInitialized = false;
 
-  // MQTT Topics
+  static const String broker = 'broker.mqtty.com';
+  static const int port = 8883;
+
+  static const String clientId = 'ventwin-app1';
+
+  // Enter the credentials from your mqtty VenTwin-Mobile credential.
+  static const String username = 'mq-tpwnny3fdt';
+  static const String password = 'VenTwin-Mobile';
+
   static const String telemetryTopic =
       'venttwin/device01/telemetry';
 
   static const String commandTopic =
       'venttwin/device01/command';
 
-  // MQTT Credentials
-  static const String username = 'venttwin';
-  static const String password = 'VenTwin';
-
-  // Receive sensor data
   final StreamController<Map<String, dynamic>> _dataController =
       StreamController<Map<String, dynamic>>.broadcast();
 
   Stream<Map<String, dynamic>> get dataStream =>
       _dataController.stream;
 
-  // =====================================
-  // CONNECT TO MQTT BROKER
-  // =====================================
-
-  Future<void> connect(String brokerIp) async {
-    client = MqttServerClient.withPort(
-      brokerIp,
-      'VenTwin-Mobile',
-      1883,
-    );
-
-    client.logging(on: false);
-
-    client.keepAlivePeriod = 20;
-    client.autoReconnect = true;
-
-    client.connectionMessage = MqttConnectMessage()
-        .withClientIdentifier('VenTwin-Mobile')
-        .authenticateAs(username, password)
-        .startClean();
-
+  Future<bool> connect() async {
     try {
+      client = MqttServerClient.withPort(
+        broker,
+        clientId,
+        port,
+      );
+
+      _clientInitialized = true;
+
+      client.logging(on: true);
+      client.secure = true;
+      client.keepAlivePeriod = 30;
+      client.autoReconnect = true;
+
+      client.connectionMessage = MqttConnectMessage()
+          .withClientIdentifier(clientId)
+          .authenticateAs(username, password)
+          .startClean();
+
+      print('Connecting to mqtty cloud...');
+
       await client.connect();
 
-      if (client.connectionStatus?.state ==
+      if (client.connectionStatus?.state !=
           MqttConnectionState.connected) {
-
-        isConnected = true;
-
-        print('MQTT Connected Successfully!');
-        print('Broker IP: $brokerIp');
-
-        // Subscribe to ESP32 sensor data
-        client.subscribe(
-          telemetryTopic,
-          MqttQos.atMostOnce,
-        );
-
-        print('Subscribed to telemetry topic!');
-
-        // Listen for incoming messages
-        client.updates?.listen((messages) {
-
-          if (messages.isEmpty) return;
-
-          final message =
-              messages[0].payload as MqttPublishMessage;
-
-          final receivedTopic = messages[0].topic;
-
-          if (receivedTopic != telemetryTopic) return;
-
-          final payload =
-              MqttPublishPayload.bytesToStringAsString(
-            message.payload.message,
-          );
-
-          print('Received MQTT Data: $payload');
-
-          try {
-            final data =
-                jsonDecode(payload) as Map<String, dynamic>;
-
-            _dataController.add(data);
-
-          } catch (e) {
-            print('Invalid telemetry JSON: $e');
-          }
-        });
-
-        // Update connection state
-        client.onDisconnected = () {
-          isConnected = false;
-          print('MQTT Disconnected!');
-        };
-
-      } else {
         isConnected = false;
-        print('MQTT Connection Failed!');
-        print('Status: ${client.connectionStatus}');
+        print('MQTT connection failed: ${client.connectionStatus}');
+        client.disconnect();
+        return false;
       }
 
+      isConnected = true;
+      print('MQTT connected successfully!');
+
+      client.subscribe(telemetryTopic, MqttQos.atMostOnce);
+      print('Subscribed to: $telemetryTopic');
+
+      client.updates?.listen((messages) {
+        if (messages.isEmpty) return;
+
+        final receivedMessage = messages[0];
+        if (receivedMessage.topic != telemetryTopic) return;
+
+        final message =
+            receivedMessage.payload as MqttPublishMessage;
+
+        final payload =
+            MqttPublishPayload.bytesToStringAsString(
+          message.payload.message,
+        );
+
+        print('Received MQTT data: $payload');
+
+        try {
+          final decoded = jsonDecode(payload);
+
+          if (decoded is Map<String, dynamic>) {
+            _dataController.add(decoded);
+          } else {
+            print('Telemetry is not a JSON object.');
+          }
+        } catch (e) {
+          print('Invalid telemetry JSON: $e');
+        }
+      });
+
+      client.onDisconnected = () {
+        isConnected = false;
+        print('MQTT disconnected!');
+      };
+
+      return true;
     } catch (e) {
       isConnected = false;
-      print('MQTT Connection Error: $e');
+      print('MQTT connection error: $e');
 
-      client.disconnect();
+      if (_clientInitialized) {
+        client.disconnect();
+      }
+
+      return false;
     }
   }
 
-  // =====================================
-  // PUBLISH FAN ON/OFF COMMAND
-  // =====================================
-
   void publishFanCommand(bool turnOn) {
-
     if (!isConnected ||
         client.connectionStatus?.state !=
             MqttConnectionState.connected) {
-
       print('Cannot send command: MQTT not connected!');
       return;
     }
@@ -135,7 +128,6 @@ class MqttService {
     final command = turnOn ? 'ON' : 'OFF';
 
     final builder = MqttClientPayloadBuilder();
-
     builder.addString(command);
 
     client.publishMessage(
@@ -147,24 +139,12 @@ class MqttService {
     print('Fan command sent: $command');
   }
 
-  // =====================================
-  // DISCONNECT
-  // =====================================
-
   void disconnect() {
-    isConnected = false;
-
-    if (client.connectionStatus?.state ==
-        MqttConnectionState.connected) {
+    if (_clientInitialized) {
       client.disconnect();
+      isConnected = false;
     }
-
-    print('MQTT Disconnected!');
   }
-
-  // =====================================
-  // DISPOSE STREAM
-  // =====================================
 
   void dispose() {
     disconnect();
