@@ -1,310 +1,660 @@
 
 #pragma once
 
+#include <Preferences.h>
+#include <WebServer.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <PubSubClient.h>
+#include <cstring>
+#include <time.h>
 
-// ================================
-// MQTT SETTINGS (NO DEFAULT WIFI)
-// ================================
+// =====================================
+// MQTT CLOUD SETTINGS
+// =====================================
 
-#define MQTT_PORT       1883
-#define MQTT_USERNAME   "venttwin"
-#define MQTT_PASSWORD   "VenTwin"
+#define MQTT_SERVER "broker.mqtty.com"
+#define MQTT_PORT 8883
 
-#define MQTT_TOPIC      "venttwin/device01/telemetry"
+#define MQTT_USERNAME "mq-apfp64grfm"
+#define MQTT_PASSWORD "VenTwin32"
 
-// Scan tuning for /24 (or smaller) subnets
-#define MQTT_SCAN_TIMEOUT_MS  150
-#define MQTT_SCAN_MAX_HOSTS   254
+#define MQTT_TELEMETRY_TOPIC "venttwin/device01/telemetry"
+#define MQTT_COMMAND_TOPIC   "venttwin/device01/command"
+
+// =====================================
+// TLS ROOT CERTIFICATE
+// =====================================
+
+static const char ROOT_CA[] PROGMEM = R"EOF(
+-----BEGIN CERTIFICATE-----
+MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw
+TzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh
+cmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4
+WhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJu
+ZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBY
+MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygc
+h77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+
+0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6U
+A5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sW
+T8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyH
+B5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UC
+B5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUv
+KBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWn
+OlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE3xDk3SzynTn
+jh8BCNAw1FtxNrQHusEwMFxIt4I7mKZ9YIqioymCzLq9gwQbooMDQaHWBfEbwrbw
+qHyGO0aoSCqI3Haadr8faqU9GY/rOPNk3sgrDQoo//fb4hVC1CLQJ13hef4Y53CI
+rU7m2Ys6xt0nUW7/vGT1M0NPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNV
+HRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkq
+hkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZL
+ubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ
+3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KK
+NFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5
+ORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur
+TkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdC
+jNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVc
+oyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq
+4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA
+mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d
+emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
+-----END CERTIFICATE-----
+)EOF";
+
+// =====================================
+// RELAY SETTINGS
+// =====================================
+
+#define RELAY_PIN 27
+#define RELAY_ON HIGH
+#define RELAY_OFF LOW
+
+// =====================================
+// CONNECTION SETTINGS
+// =====================================
+
+#define MQTT_RECONNECT_INTERVAL 5000
+#define WIFI_TIME_WAIT_MS 30000
+
+#define WIFI_RECONNECT_INTERVAL 10000
+#define TLS_RETRY_INTERVAL 60000
 
 namespace VentTwinMQTT {
 
-  inline WiFiClient& wifiClient() {
-    static WiFiClient client;
+  // =====================================
+  // SECURE MQTT CLIENT
+  // =====================================
+
+  inline WiFiClientSecure& secureClient() {
+    static WiFiClientSecure client;
     return client;
   }
 
   inline PubSubClient& client() {
-    static PubSubClient mqtt(wifiClient());
+    static PubSubClient mqtt(secureClient());
     return mqtt;
   }
 
   inline unsigned long& lastReconnectAttempt() {
-    static unsigned long lastAttempt = 0;
-    return lastAttempt;
+    static unsigned long value = 0;
+    return value;
   }
 
   inline String& ssidStore() {
-    static String ssid = "";
-    return ssid;
+    static String value = "";
+    return value;
   }
 
   inline String& passwordStore() {
-    static String password = "";
-    return password;
+    static String value = "";
+    return value;
   }
 
-  inline IPAddress& brokerIpStore() {
-    static IPAddress ip(0, 0, 0, 0);
-    return ip;
+  inline bool& timeSynced() {
+    static bool value = false;
+    return value;
   }
 
-  inline bool& brokerFoundStore() {
-    static bool found = false;
-    return found;
+  inline unsigned long& lastWiFiReconnectAttempt() {
+    static unsigned long value = 0;
+    return value;
   }
 
-  inline String readSerialLine(const char* prompt, bool maskInput = false) {
-    while (Serial.available() > 0) {
-      Serial.read();
+  inline unsigned long& lastTLSAttempt() {
+    static unsigned long value = 0;
+    return value;
+  }
+
+  // =====================================
+  // PROVISIONING WEB SERVER
+  // =====================================
+
+  inline WebServer& provisioningServer() {
+    static WebServer server(80);
+    return server;
+  }
+
+  inline bool& provisioningServerStarted() {
+    static bool started = false;
+    return started;
+  }
+
+  // =====================================
+  // SAVE AND LOAD WIFI CREDENTIALS
+  // =====================================
+
+  inline bool loadWiFiCredentials() {
+
+    Preferences preferences;
+
+    if (!preferences.begin("venttwin", true)) {
+      Serial.println("Could not open Wi-Fi storage.");
+      return false;
     }
 
-    Serial.print(prompt);
-    String input = "";
+    ssidStore() = preferences.getString("ssid", "");
+    passwordStore() = preferences.getString("password", "");
 
-    while (true) {
-      while (Serial.available() > 0) {
-        char c = (char)Serial.read();
-        if (c == '\r') {
-          continue;
-        }
-        if (c == '\n') {
-          if (maskInput) {
-            Serial.println("********");
-          } else {
-            Serial.println(input);
-          }
-          input.trim();
-          return input;
-        }
-        input += c;
+    preferences.end();
+
+    return ssidStore().length() > 0;
+  }
+
+  inline bool saveWiFiCredentials() {
+
+    Preferences preferences;
+
+    if (!preferences.begin("venttwin", false)) {
+      Serial.println("Failed to open Wi-Fi storage!");
+      return false;
+    }
+
+    preferences.putString("ssid", ssidStore());
+    preferences.putString("password", passwordStore());
+
+    preferences.end();
+
+    Serial.println("Wi-Fi credentials saved in ESP32 memory!");
+
+    return true;
+  }
+
+  // =====================================
+  // REMOTE FAN COMMAND STATE
+  // =====================================
+
+  inline bool& remoteCommandReceived() {
+    static bool received = false;
+    return received;
+  }
+
+  inline bool& remoteFanState() {
+    static bool state = false;
+    return state;
+  }
+
+  // =====================================
+  // RECEIVE COMMANDS FROM FLUTTER
+  // =====================================
+
+  inline void mqttCallback(
+    char* topic,
+    byte* payload,
+    unsigned int length
+  ) {
+
+    String receivedTopic = String(topic);
+    String message = "";
+
+    for (unsigned int i = 0; i < length; i++) {
+      message += (char)payload[i];
+    }
+
+    message.trim();
+    message.toUpperCase();
+
+    Serial.println();
+    Serial.println("========== MQTT COMMAND ==========");
+    Serial.print("Topic: ");
+    Serial.println(receivedTopic);
+    Serial.print("Command: ");
+    Serial.println(message);
+
+    if (receivedTopic == MQTT_COMMAND_TOPIC) {
+
+      if (message == "ON") {
+
+        digitalWrite(RELAY_PIN, RELAY_ON);
+
+        remoteFanState() = true;
+        remoteCommandReceived() = true;
+
+        Serial.println("Remote command: FAN ON");
+        Serial.println("Relay turned ON");
+
+      } else if (message == "OFF") {
+
+        digitalWrite(RELAY_PIN, RELAY_OFF);
+
+        remoteFanState() = false;
+        remoteCommandReceived() = true;
+
+        Serial.println("Remote command: FAN OFF");
+        Serial.println("Relay turned OFF");
+
+      } else {
+
+        Serial.println("Unknown MQTT command!");
       }
-      delay(10);
     }
+
+    Serial.println("==================================");
   }
 
-  inline bool probeMqttBroker(const IPAddress& candidateIp, uint16_t port, uint16_t timeoutMs) {
-    WiFiClient probe;
-    probe.setTimeout(timeoutMs);
+  // =====================================
+  // RECEIVE WIFI CREDENTIALS FROM FLUTTER
+  // =====================================
 
-    if (!probe.connect(candidateIp, port, timeoutMs)) {
-      return false;
+  inline void handleWiFiConfiguration() {
+
+    WebServer& server = provisioningServer();
+
+    String newSSID = server.arg("ssid");
+    String newPassword = server.arg("password");
+
+    newSSID.trim();
+
+    if (newSSID.length() == 0) {
+      server.send(
+        400,
+        "application/json",
+        "{\"success\":false,\"message\":\"SSID is required\"}"
+      );
+      return;
     }
 
-    // Minimal MQTT 3.1.1 CONNECT packet with clientId "vtwin-probe"
-    const char* clientId = "vtwin-probe";
-    uint16_t idLen = strlen(clientId);
+    Serial.println();
+    Serial.println("Wi-Fi credentials received from VenTwin app.");
+    Serial.print("Testing Wi-Fi network: ");
+    Serial.println(newSSID);
+    Serial.println("Attempting connection...");
 
-    // Variable header (10 bytes: protocol name "MQTT" + level 4 + flags 0x02 + keepalive 10s)
-    // Payload: 2-byte length + clientId
-    uint8_t packet[32];
-    size_t idx = 0;
+    String previousSSID = ssidStore();
+    String previousPassword = passwordStore();
 
-    uint8_t remainingLength = 10 + 2 + idLen;
-    packet[idx++] = 0x10; // CONNECT packet type
-    packet[idx++] = remainingLength;
+    // Keep the setup hotspot running while connecting.
+    WiFi.disconnect(false, false);
+delay(1000);
 
-    packet[idx++] = 0x00;
-    packet[idx++] = 0x04;
-    packet[idx++] = 'M';
-    packet[idx++] = 'Q';
-    packet[idx++] = 'T';
-    packet[idx++] = 'T';
-    packet[idx++] = 0x04; // MQTT 3.1.1
-    packet[idx++] = 0x02; // Clean session
-    packet[idx++] = 0x00;
-    packet[idx++] = 0x0A; // Keepalive = 10s
+WiFi.mode(WIFI_AP_STA);
+delay(500);
 
-    packet[idx++] = (uint8_t)(idLen >> 8);
-    packet[idx++] = (uint8_t)(idLen & 0xFF);
-    memcpy(&packet[idx], clientId, idLen);
-    idx += idLen;
+WiFi.begin(newSSID.c_str(), newPassword.c_str());
 
-    probe.write(packet, idx);
-    probe.flush();
+    unsigned long startTime = millis();
 
-    unsigned long start = millis();
-    while (probe.connected() && (millis() - start) < timeoutMs) {
-      if (probe.available() >= 2) {
-        uint8_t respType = probe.read();
-        uint8_t remLen = probe.read();
-        probe.stop();
-        // 0x20 = CONNACK
-        return (respType == 0x20 && remLen >= 2);
+    while (
+      WiFi.status() != WL_CONNECTED &&
+      millis() - startTime < 20000
+    ) {
+      delay(250);
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+
+      ssidStore() = newSSID;
+      passwordStore() = newPassword;
+
+      if (!saveWiFiCredentials()) {
+
+        ssidStore() = previousSSID;
+        passwordStore() = previousPassword;
+
+        server.send(
+          500,
+          "application/json",
+          "{\"success\":false,\"message\":\"Could not save credentials\"}"
+        );
+
+        return;
       }
-      delay(5);
-    }
 
-    probe.stop();
-    return false;
+      // A new connection needs a fresh NTP synchronization.
+      timeSynced() = false;
+      lastTLSAttempt() = 0;
+
+      Serial.println();
+      Serial.println("Wi-Fi connected successfully!");
+
+      Serial.print("ESP32 Wi-Fi IP: ");
+      Serial.println(WiFi.localIP());
+
+      // Respond immediately. TLS setup happens later in loop().
+      server.send(
+        200,
+        "application/json",
+        "{\"success\":true,\"message\":\"Wi-Fi connected successfully\"}"
+      );
+
+    } else {
+
+      Serial.println();
+      Serial.println("Wi-Fi connection failed.");
+      Serial.println("Check SSID, password, and 2.4 GHz network.");
+
+      ssidStore() = previousSSID;
+      passwordStore() = previousPassword;
+
+      WiFi.disconnect(false, false);
+
+      if (previousSSID.length() > 0) {
+        WiFi.begin(
+          previousSSID.c_str(),
+          previousPassword.c_str()
+        );
+      }
+
+      server.send(
+        401,
+        "application/json",
+        "{\"success\":false,\"message\":\"Incorrect Wi-Fi name or password, or network unavailable\"}"
+      );
+    }
   }
 
-  inline bool discoverMqttBrokerIp(IPAddress& outIp) {
-    if (WiFi.status() != WL_CONNECTED) {
-      return false;
-    }
+  // =====================================
+  // START TEMPORARY SETUP HOTSPOT
+  // =====================================
 
-    IPAddress localIp = WiFi.localIP();
-    IPAddress subnet = WiFi.subnetMask();
+  inline void startProvisioningAP() {
 
-    uint32_t ipNum = (uint32_t)localIp;
-    uint32_t maskNum = (uint32_t)subnet;
-    uint32_t networkNum = ipNum & maskNum;
-    uint32_t broadcastNum = networkNum | (~maskNum);
+    Serial.println();
+    Serial.println("Starting VenTwin setup hotspot...");
 
-    // Note: IPAddress on ESP32/Arduino is stored in network byte order in uint32_t
-    uint32_t netHost = ntohl(networkNum);
-    uint32_t bcastHost = ntohl(broadcastNum);
-    uint32_t selfHost = ntohl(ipNum);
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.setAutoReconnect(true);
 
-    if (bcastHost <= netHost + 1) {
-      return false;
-    }
-
-    uint32_t totalHosts = bcastHost - netHost - 1;
-    uint32_t scanLimit = totalHosts < MQTT_SCAN_MAX_HOSTS ? totalHosts : MQTT_SCAN_MAX_HOSTS;
-
-    Serial.printf(
-      "Scanning local subnet for MQTT broker on port %u (up to %u hosts)...\n",
-      MQTT_PORT,
-      scanLimit
+    bool apStarted = WiFi.softAP(
+      "VenTwin-Setup",
+      "VenTwin123"
     );
 
-    for (uint32_t offset = 1; offset <= scanLimit; offset++) {
-      uint32_t candidateHost = netHost + offset;
-      if (candidateHost >= bcastHost) {
-        break;
-      }
-      if (candidateHost == selfHost) {
-        continue;
-      }
+    if (!apStarted) {
 
-      IPAddress candidateIp(htonl(candidateHost));
-
-      if (probeMqttBroker(candidateIp, MQTT_PORT, MQTT_SCAN_TIMEOUT_MS)) {
-        outIp = candidateIp;
-        Serial.print("MQTT broker found at IP: ");
-        Serial.println(outIp);
-        return true;
-      }
-
-      if (offset % 32 == 0) {
-        Serial.print(".");
-      }
+      Serial.println("ERROR: Failed to start VenTwin-Setup!");
+      return;
     }
 
-    Serial.println();
-    Serial.println("No MQTT broker discovered on local subnet.");
-    return false;
+    WebServer& server = provisioningServer();
+
+    server.on(
+      "/configure",
+      HTTP_POST,
+      handleWiFiConfiguration
+    );
+
+    server.on(
+      "/status",
+      HTTP_GET,
+      []() {
+        provisioningServer().send(
+          200,
+          "application/json",
+          "{\"success\":true,\"device\":\"VenTwin ESP32\"}"
+        );
+      }
+    );
+
+    server.begin();
+
+    provisioningServerStarted() = true;
+
+    Serial.println("VenTwin setup hotspot started successfully!");
+    Serial.print("Wi-Fi name: ");
+    Serial.println("VenTwin-Setup");
+    Serial.print("Wi-Fi password: ");
+    Serial.println("VenTwin123");
+    Serial.print("Hotspot IP: ");
+    Serial.println(WiFi.softAPIP());
+    Serial.println("HTTP server started on port 80.");
   }
 
-  inline void begin() {
-    if (!Serial) {
-      Serial.begin(115200);
-    }
+  // =====================================
+  // SETUP TLS CERTIFICATE AND CLOCK
+  // =====================================
+
+  inline bool setupSecureConnection() {
 
     Serial.println();
-    Serial.println("=== VentTwin Wi-Fi & MQTT Setup ===");
+    Serial.println("Configuring TLS certificate...");
 
-    ssidStore() = readSerialLine("Enter Wi-Fi SSID: ", false);
-    passwordStore() = readSerialLine("Enter Wi-Fi Password: ", true);
+    secureClient().setCACert(ROOT_CA);
 
-    Serial.print("Connecting to Wi-Fi \"");
-    Serial.print(ssidStore());
-    Serial.println("\"...");
+    Serial.println("Synchronizing time for TLS...");
 
-    WiFi.mode(WIFI_STA);
-    WiFi.disconnect(true);
-    delay(100);
-    WiFi.begin(ssidStore().c_str(), passwordStore().c_str());
+    configTime(
+      3600,
+      0,
+      "pool.ntp.org",
+      "time.google.com"
+    );
 
-    int attempts = 0;
-    while (WiFi.status() != WL_CONNECTED && attempts < 30) {
+    unsigned long start = millis();
+
+    while (
+      time(nullptr) < 1700000000 &&
+      millis() - start < WIFI_TIME_WAIT_MS
+    ) {
       delay(500);
       Serial.print(".");
-      attempts++;
     }
 
-    if (WiFi.status() != WL_CONNECTED) {
+    if (time(nullptr) < 1700000000) {
+
       Serial.println();
-      Serial.println("Wi-Fi Connection Failed!");
-      brokerFoundStore() = false;
-      return;
+      Serial.println("NTP time synchronization failed!");
+
+      timeSynced() = false;
+      return false;
     }
 
     Serial.println();
-    Serial.println("Wi-Fi Connected!");
-    Serial.print("Wi-Fi Name: ");
-    Serial.println(WiFi.SSID());
-    Serial.print("ESP32 IP Address: ");
-    Serial.println(WiFi.localIP());
+    Serial.println("System time synchronized!");
 
-    IPAddress foundIp;
-    brokerFoundStore() = discoverMqttBrokerIp(foundIp);
-    if (brokerFoundStore()) {
-      brokerIpStore() = foundIp;
-      client().setServer(brokerIpStore(), MQTT_PORT);
-      client().setBufferSize(256);
+    timeSynced() = true;
+
+    return true;
+  }
+
+  // =====================================
+  // WIFI AND MQTT SETUP
+  // =====================================
+
+  inline void begin() {
+
+    Serial.begin(115200);
+    delay(500);
+
+    pinMode(RELAY_PIN, OUTPUT);
+    digitalWrite(RELAY_PIN, RELAY_OFF);
+
+    client().setCallback(mqttCallback);
+    client().setBufferSize(256);
+    client().setServer(MQTT_SERVER, MQTT_PORT);
+
+    Serial.println();
+    Serial.println("==================================");
+    Serial.println("     VenTwin Cloud MQTT Setup");
+    Serial.println("==================================");
+
+    // Always start the setup hotspot.
+    startProvisioningAP();
+
+    // Load credentials saved from an earlier setup.
+    if (loadWiFiCredentials()) {
+
+      Serial.println("Saved Wi-Fi credentials found!");
+
+      Serial.print("Connecting to: ");
+      Serial.println(ssidStore());
+
+      WiFi.begin(
+        ssidStore().c_str(),
+        passwordStore().c_str()
+      );
+
+      Serial.println("Wi-Fi connection will continue in background.");
+
+    } else {
+
+      Serial.println("No saved Wi-Fi credentials found.");
+      Serial.println("Connect your phone to VenTwin-Setup.");
+      Serial.println("Then configure Wi-Fi using the VenTwin app.");
     }
   }
 
-  inline void connectIfNeeded() {
-    if (WiFi.status() != WL_CONNECTED || client().connected()) {
+  // =====================================
+  // MAINTAIN WIFI CONNECTION
+  // =====================================
+
+  inline void maintainWiFiConnection() {
+
+    if (WiFi.status() == WL_CONNECTED) {
       return;
     }
 
-    if (millis() - lastReconnectAttempt() < 5000) {
+    if (ssidStore().length() == 0) {
+      return;
+    }
+
+    if (
+      millis() - lastWiFiReconnectAttempt() <
+      WIFI_RECONNECT_INTERVAL
+    ) {
+      return;
+    }
+
+    lastWiFiReconnectAttempt() = millis();
+
+    Serial.println("Wi-Fi disconnected!");
+    Serial.println("Attempting automatic reconnection...");
+
+    WiFi.begin(
+      ssidStore().c_str(),
+      passwordStore().c_str()
+    );
+  }
+
+  // =====================================
+  // MAINTAIN TLS TIME SYNCHRONIZATION
+  // =====================================
+
+  inline void maintainSecureConnection() {
+
+    if (WiFi.status() != WL_CONNECTED) {
+      return;
+    }
+
+    if (timeSynced()) {
+      return;
+    }
+
+    if (
+      millis() - lastTLSAttempt() <
+      TLS_RETRY_INTERVAL &&
+      lastTLSAttempt() != 0
+    ) {
+      return;
+    }
+
+    lastTLSAttempt() = millis();
+
+    setupSecureConnection();
+  }
+
+  // =====================================
+  // MQTT CONNECTION
+  // =====================================
+
+  inline void connectIfNeeded() {
+
+    if (
+      WiFi.status() != WL_CONNECTED ||
+      client().connected() ||
+      !timeSynced()
+    ) {
+      return;
+    }
+
+    if (
+      millis() - lastReconnectAttempt() <
+      MQTT_RECONNECT_INTERVAL
+    ) {
       return;
     }
 
     lastReconnectAttempt() = millis();
 
-    if (!brokerFoundStore()) {
-      IPAddress foundIp;
-      brokerFoundStore() = discoverMqttBrokerIp(foundIp);
-      if (!brokerFoundStore()) {
-        return;
-      }
-      brokerIpStore() = foundIp;
-      client().setServer(brokerIpStore(), MQTT_PORT);
-      client().setBufferSize(256);
-    }
+    Serial.print("Connecting to mqtty cloud broker... ");
 
-    Serial.print("Connecting to MQTT broker at ");
-    Serial.print(brokerIpStore());
-    Serial.print("...");
+    String clientId = "ventwin-esp32";
 
-    String clientId = "VentTwin-ESP32-";
-    clientId += String((uint32_t)ESP.getEfuseMac(), HEX);
+    clientId += String(
+      (uint32_t)ESP.getEfuseMac(),
+      HEX
+    );
 
-    bool connected;
-    if (String(MQTT_USERNAME).length() > 0) {
-      connected = client().connect(
-        clientId.c_str(),
-        MQTT_USERNAME,
-        MQTT_PASSWORD
-      );
-    } else {
-      connected = client().connect(clientId.c_str());
-    }
+    bool connected = client().connect(
+      clientId.c_str(),
+      MQTT_USERNAME,
+      MQTT_PASSWORD
+    );
 
     if (connected) {
-      Serial.println(" connected!");
+
+      Serial.println("CONNECTED!");
+
+      if (client().subscribe(MQTT_COMMAND_TOPIC)) {
+        Serial.println("Subscribed to command topic!");
+      } else {
+        Serial.println("Command subscription failed!");
+      }
+
     } else {
-      Serial.print(" failed, MQTT state = ");
+
+      Serial.print("Connection failed, MQTT state = ");
       Serial.println(client().state());
-      brokerFoundStore() = false; // Re-scan next cycle if IP changed or broker moved
     }
   }
 
+  // =====================================
+  // MAIN MQTT AND PROVISIONING LOOP
+  // =====================================
+
   inline void loop() {
+
+    // Process HTTP requests from the Flutter app.
+    if (provisioningServerStarted()) {
+      provisioningServer().handleClient();
+    }
+
+    // Maintain Wi-Fi connection.
+    maintainWiFiConnection();
+
+    // Synchronize time before using secure MQTT.
+    maintainSecureConnection();
+
+    // Connect to MQTT when Wi-Fi and TLS are ready.
     connectIfNeeded();
 
+    // Process incoming MQTT messages.
     if (client().connected()) {
       client().loop();
     }
   }
+
+  // =====================================
+  // PUBLISH SENSOR DATA TO FLUTTER
+  // =====================================
 
   inline bool publishTelemetry(
     float temperature,
@@ -313,8 +663,13 @@ namespace VentTwinMQTT {
     const char* buttonStatus,
     const char* controlMode
   ) {
+
     if (!client().connected()) {
-      Serial.println("MQTT not connected: telemetry not published");
+
+      Serial.println(
+        "MQTT not connected: telemetry not published"
+      );
+
       return false;
     }
 
@@ -323,8 +678,13 @@ namespace VentTwinMQTT {
     snprintf(
       payload,
       sizeof(payload),
-      "{\"temperature\":%.1f,\"humidity\":%.1f,"
-      "\"fan\":\"%s\",\"button\":\"%s\",\"mode\":\"%s\"}",
+
+      "{\"temperature\":%.1f,"
+      "\"humidity\":%.1f,"
+      "\"fan\":\"%s\","
+      "\"button\":\"%s\","
+      "\"mode\":\"%s\"}",
+
       temperature,
       humidity,
       fanOn ? "ON" : "OFF",
@@ -332,12 +692,18 @@ namespace VentTwinMQTT {
       controlMode
     );
 
-    bool success = client().publish(MQTT_TOPIC, payload);
+    bool success = client().publish(
+      MQTT_TELEMETRY_TOPIC,
+      payload
+    );
 
     if (success) {
+
       Serial.print("MQTT published: ");
       Serial.println(payload);
+
     } else {
+
       Serial.println("MQTT publish failed");
     }
 
