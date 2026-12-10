@@ -26,7 +26,7 @@ class _DashboardShellState extends State<DashboardShell> {
 
   late final List<Widget> _screens = [
     VenTwinDashboardScreen(mqtt: _mqtt),
-    StatsScreen(mqtt: _mqtt),
+    StatsScreen(),
     const ProfileScreen(),
   ];
 

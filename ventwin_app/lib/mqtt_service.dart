@@ -1,6 +1,7 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:mqtt_client/mqtt_client.dart';
 import 'package:mqtt_client/mqtt_server_client.dart';
@@ -53,6 +54,13 @@ class MqttService {
           .startClean();
 
       print('Connecting to mqtty cloud...');
+
+      try {
+  final addresses = await InternetAddress.lookup(broker);
+  print('DNS LOOKUP SUCCESS: $addresses');
+} catch (e) {
+  print('DNS LOOKUP FAILED: $e');
+}
 
       await client.connect();
 
