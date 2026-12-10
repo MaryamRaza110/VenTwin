@@ -1,10 +1,16 @@
 import 'dart:math' as math;
+import 'dart:convert';
 import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
 import 'dashboard_shell.dart';
-// import 'wifi_credentials.dart';
-import 'storage_service.dart';
+import 'package:sqflite/sqflite.dart';
+import 'package:path/path.dart' as path;
+import 'package:wifi_iot/wifi_iot.dart';
 
-void main() {
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  // await BackendService.startBackend();
   runApp(const VenTwinApp());
 }
 
@@ -42,6 +48,7 @@ class _SetupAccountScreenState extends State<SetupAccountScreen> {
   final _passwordController = TextEditingController();
 
   bool _obscurePassword = true;
+  bool _isSaving = false;
 
   @override
   void dispose() {
@@ -54,32 +61,134 @@ class _SetupAccountScreenState extends State<SetupAccountScreen> {
   }
 
   
+
+  
+
 Future<void> _onNextPressed() async {
-  // Step 1: Validate all fields
+  // 1. Validate all fields
   if (!(_formKey.currentState?.validate() ?? false)) {
     return;
   }
 
-  try {
-    // Step 2: Get user input and save it in a text file
-    String userData = '''
-User Name: ${_userNameController.text.trim()}
-Email: ${_emailController.text.trim()}
-Room Number: ${_roomNoController.text.trim()}
-WiFi SSID: ${_ssidController.text.trim()}
-WiFi Password: ${_passwordController.text}
-''';
+  setState(() {
+    _isSaving = true;
+  });
 
-    // Step 3: Save information
-    await StorageService.saveData(userData);
+  try {
+    // 2. Send Wi-Fi credentials to ESP32
+    const String esp32Url = 'http://192.168.4.1/configure';
+
+    final response = await http
+        .post(
+          Uri.parse(esp32Url),
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: {
+            'ssid': _ssidController.text.trim(),
+            'password': _passwordController.text,
+          },
+        )
+        .timeout(const Duration(seconds: 25));
+
+    // 3. Check ESP32 response
+    bool wifiConnected = false;
+
+    if (response.statusCode == 200) {
+      final result = jsonDecode(response.body);
+
+      wifiConnected = result is Map &&
+          result['success'] == true;
+    }
+
+    if (!wifiConnected) {
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Wi-Fi connection failed. Check your SSID and password.',
+          ),
+          backgroundColor: Colors.red,
+        ),
+      );
+
+      return;
+    }
+
+    // 4. Switch the phone from VenTwin-Setup
+// to the user's normal internet Wi-Fi.
+bool phoneWifiConnected = false;
+
+try {
+  print('Switching phone to: ${_ssidController.text.trim()}');
+
+  phoneWifiConnected = await WiFiForIoTPlugin.connect(
+    _ssidController.text.trim(),
+    password: _passwordController.text,
+    security: NetworkSecurity.WPA,
+    joinOnce: false,
+    withInternet: true,
+    timeoutInSeconds: 30,
+  );
+
+  print('Phone Wi-Fi connection result: $phoneWifiConnected');
+} catch (e) {
+  print('Phone Wi-Fi switching error: $e');
+}
+
+if (!phoneWifiConnected) {
+  if (!mounted) return;
+
+  ScaffoldMessenger.of(context).showSnackBar(
+    const SnackBar(
+      content: Text(
+        'ESP32 is configured, but phone Wi-Fi switching was unsuccessful. Please connect to your normal Wi-Fi.',
+      ),
+      backgroundColor: Colors.orange,
+      duration: Duration(seconds: 6),
+    ),
+  );
+
+  return;
+}
+
+    // 4. Save details in SQLite ONLY after ESP32 connects
+    await VenTwinDatabase.instance.saveSetupDetails(
+      userName: _userNameController.text.trim(),
+      email: _emailController.text.trim(),
+      roomNumber: _roomNoController.text.trim(),
+      wifiSSID: _ssidController.text.trim(),
+      wifiPassword: _passwordController.text,
+    );
 
     if (!mounted) return;
 
-    // Step 4: Navigate to Dashboard
+    // 5. Show success message
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'Wi-Fi connected! Your details have been saved.',
+        ),
+        backgroundColor: Colors.green,
+      ),
+    );
+
+    // 6. Open dashboard
     Navigator.pushReplacement(
       context,
       MaterialPageRoute(
         builder: (context) => const DashboardShell(),
+      ),
+    );
+
+  } on http.ClientException catch (e) {
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('Cannot communicate with ESP32: $e'),
+        backgroundColor: Colors.red,
       ),
     );
 
@@ -88,9 +197,17 @@ WiFi Password: ${_passwordController.text}
 
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('Error saving information: $e'),
+        content: Text('Setup failed: $e'),
+        backgroundColor: Colors.red,
       ),
     );
+
+  } finally {
+    if (mounted) {
+      setState(() {
+        _isSaving = false;
+      });
+    }
   }
 }
 
@@ -320,7 +437,7 @@ WiFi Password: ${_passwordController.text}
                                     ],
                                   ),
                                   child: ElevatedButton(
-                                    onPressed: _onNextPressed,
+                                    onPressed: _isSaving ? null : _onNextPressed,
                                     style: ElevatedButton.styleFrom(
                                       backgroundColor: Colors.transparent,
                                       shadowColor: Colors.transparent,
@@ -329,21 +446,30 @@ WiFi Password: ${_passwordController.text}
                                         borderRadius: BorderRadius.circular(18),
                                       ),
                                     ),
-                                    child: Row(
-                                      mainAxisAlignment: MainAxisAlignment.center,
-                                      children: const [
-                                        Text(
-                                          'Next',
-                                          style: TextStyle(
-                                            fontSize: 20,
-                                            fontWeight: FontWeight.w600,
-                                            letterSpacing: 0.2,
-                                          ),
-                                        ),
-                                        SizedBox(width: 10),
-                                        Icon(Icons.arrow_forward, size: 22),
-                                      ],
-                                    ),
+                                    child: _isSaving
+    ? const SizedBox(
+        height: 24,
+        width: 24,
+        child: CircularProgressIndicator(
+          color: Colors.white,
+          strokeWidth: 2,
+        ),
+      )
+    : const Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Text(
+            'Next',
+            style: TextStyle(
+              fontSize: 20,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 0.2,
+            ),
+          ),
+          SizedBox(width: 10),
+          Icon(Icons.arrow_forward, size: 22),
+        ],
+      ),
                                   ),
                                 ),
                               ),
@@ -692,5 +818,101 @@ class _BackgroundWavesPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+// ============================================
+// VENTWIN SQLITE DATABASE
+// ============================================
+
+class VenTwinDatabase {
+  static final VenTwinDatabase instance = VenTwinDatabase._init();
+
+  static Database? _database;
+
+  VenTwinDatabase._init();
+
+  Future<Database> get database async {
+    if (_database != null) {
+      return _database!;
+    }
+
+    _database = await _initDatabase();
+    return _database!;
+  }
+
+  Future<Database> _initDatabase() async {
+    final databasePath = await getDatabasesPath();
+
+    final dbPath = path.join(
+      databasePath,
+      'ventwin.db',
+    );
+
+    return await openDatabase(
+      dbPath,
+      version: 1,
+      onCreate: _createDatabase,
+    );
+  }
+
+  Future<void> _createDatabase(Database db, int version) async {
+    await db.execute('''
+      CREATE TABLE setup_details (
+        id INTEGER PRIMARY KEY,
+        user_name TEXT NOT NULL,
+        email TEXT NOT NULL,
+        room_number TEXT NOT NULL,
+        wifi_ssid TEXT NOT NULL,
+        wifi_password TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    ''');
+  }
+
+  Future<void> saveSetupDetails({
+    required String userName,
+    required String email,
+    required String roomNumber,
+    required String wifiSSID,
+    required String wifiPassword,
+  }) async {
+    final db = await database;
+
+    await db.insert(
+      'setup_details',
+      {
+        'id': 1,
+        'user_name': userName,
+        'email': email,
+        'room_number': roomNumber,
+        'wifi_ssid': wifiSSID,
+        'wifi_password': wifiPassword,
+        'created_at': DateTime.now().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<Map<String, dynamic>?> getSetupDetails() async {
+    final db = await database;
+
+    final result = await db.query(
+      'setup_details',
+      where: 'id = ?',
+      whereArgs: [1],
+    );
+
+    if (result.isNotEmpty) {
+      return result.first;
+    }
+
+    return null;
+  }
+
+  Future<void> closeDatabase() async {
+    final db = await database;
+    await db.close();
+    _database = null;
+  }
 }
 

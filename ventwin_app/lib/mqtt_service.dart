@@ -14,7 +14,7 @@ class MqttService {
   static const String broker = 'broker.mqtty.com';
   static const int port = 8883;
 
-  static const String clientId = 'ventwin-app1';
+  static const String clientId = 'ventwin-app';
 
   // Enter the credentials from your mqtty VenTwin-Mobile credential.
   static const String username = 'mq-tpwnny3fdt';
