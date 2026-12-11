@@ -66,12 +66,32 @@ class _SetupAccountScreenState extends State<SetupAccountScreen> {
     super.dispose();
   }
 
-  
+  Future<void> _registerUserWithSupabase() async {
+  final supabase = Supabase.instance.client;
+
+  final username = _userNameController.text.trim();
+  final email = _emailController.text.trim();
+
+  try {
+    await supabase.auth.signInWithOtp(
+      email: email,
+      shouldCreateUser: true,
+      data: {
+        'username': username,
+      },
+    );
+
+    debugPrint('Supabase: OTP email sent to $email');
+    debugPrint('Supabase: Username saved in user metadata.');
+  } catch (e) {
+    debugPrint('Supabase authentication error: $e');
+    rethrow;
+  }
+}
 
   
 
 Future<void> _onNextPressed() async {
-  // 1. Validate all fields
   if (!(_formKey.currentState?.validate() ?? false)) {
     return;
   }
@@ -81,7 +101,21 @@ Future<void> _onNextPressed() async {
   });
 
   try {
-    // 2. Send Wi-Fi credentials to ESP32
+    // STEP 1: Register user with Supabase Authentication.
+    await _registerUserWithSupabase();
+
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'Authentication email sent. Please check your inbox.',
+        ),
+        backgroundColor: Colors.green,
+      ),
+    );
+
+    // STEP 2: Send Wi-Fi credentials to ESP32.
     const String esp32Url = 'http://192.168.4.1/configure';
 
     final response = await http
@@ -97,69 +131,55 @@ Future<void> _onNextPressed() async {
         )
         .timeout(const Duration(seconds: 25));
 
-    // 3. Check ESP32 response
-    bool wifiConnected = false;
+    bool esp32Connected = false;
 
     if (response.statusCode == 200) {
       final result = jsonDecode(response.body);
 
-      wifiConnected = result is Map &&
-          result['success'] == true;
+      esp32Connected =
+          result is Map && result['success'] == true;
     }
 
-    if (!wifiConnected) {
-      if (!mounted) return;
+    if (!esp32Connected) {
+      throw Exception(
+        'ESP32 could not accept the Wi-Fi credentials. '
+        'Check the SSID, password, and ESP32 connection.',
+      );
+    }
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Wi-Fi connection failed. Check your SSID and password.',
-          ),
-          backgroundColor: Colors.red,
-        ),
+    // STEP 3: Connect the phone to the router Wi-Fi.
+    bool phoneWifiConnected = false;
+
+    try {
+      debugPrint(
+        'Switching phone to: ${_ssidController.text.trim()}',
       );
 
-      return;
+      phoneWifiConnected = await WiFiForIoTPlugin.connect(
+        _ssidController.text.trim(),
+        password: _passwordController.text,
+        security: NetworkSecurity.WPA,
+        joinOnce: true,
+        withInternet: true,
+        timeoutInSeconds: 30,
+      );
+
+      debugPrint(
+        'Phone Wi-Fi connection result: $phoneWifiConnected',
+      );
+    } catch (e) {
+      debugPrint('Phone Wi-Fi switching error: $e');
     }
 
-    // 4. Switch the phone from VenTwin-Setup
-// to the user's normal internet Wi-Fi.
-bool phoneWifiConnected = false;
+    if (!phoneWifiConnected) {
+      throw Exception(
+        'ESP32 was configured, but the phone could not switch '
+        'to your router Wi-Fi. Connect your phone to your normal '
+        'Wi-Fi and try again.',
+      );
+    }
 
-try {
-  print('Switching phone to: ${_ssidController.text.trim()}');
-
-  phoneWifiConnected = await WiFiForIoTPlugin.connect(
-    _ssidController.text.trim(),
-    password: _passwordController.text,
-    security: NetworkSecurity.WPA,
-    joinOnce: false,
-    withInternet: true,
-    timeoutInSeconds: 30,
-  );
-
-  print('Phone Wi-Fi connection result: $phoneWifiConnected');
-} catch (e) {
-  print('Phone Wi-Fi switching error: $e');
-}
-
-if (!phoneWifiConnected) {
-  if (!mounted) return;
-
-  ScaffoldMessenger.of(context).showSnackBar(
-    const SnackBar(
-      content: Text(
-        'ESP32 is configured, but phone Wi-Fi switching was unsuccessful. Please connect to your normal Wi-Fi.',
-      ),
-      backgroundColor: Colors.orange,
-      duration: Duration(seconds: 6),
-    ),
-  );
-
-  return;
-}
-
-    // 4. Save details in SQLite ONLY after ESP32 connects
+    // STEP 4: Save setup details in SQLite.
     await VenTwinDatabase.instance.saveSetupDetails(
       userName: _userNameController.text.trim(),
       email: _emailController.text.trim(),
@@ -170,24 +190,23 @@ if (!phoneWifiConnected) {
 
     if (!mounted) return;
 
-    // 5. Show success message
+    // STEP 5: Show success message.
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
         content: Text(
-          'Wi-Fi connected! Your details have been saved.',
+          'Setup details saved successfully!',
         ),
         backgroundColor: Colors.green,
       ),
     );
 
-    // 6. Open dashboard
+    // STEP 6: Open dashboard.
     Navigator.pushReplacement(
       context,
       MaterialPageRoute(
         builder: (context) => const DashboardShell(),
       ),
     );
-
   } on http.ClientException catch (e) {
     if (!mounted) return;
 
@@ -197,7 +216,6 @@ if (!phoneWifiConnected) {
         backgroundColor: Colors.red,
       ),
     );
-
   } catch (e) {
     if (!mounted) return;
 
@@ -205,9 +223,9 @@ if (!phoneWifiConnected) {
       SnackBar(
         content: Text('Setup failed: $e'),
         backgroundColor: Colors.red,
+        duration: const Duration(seconds: 6),
       ),
     );
-
   } finally {
     if (mounted) {
       setState(() {
