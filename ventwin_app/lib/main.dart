@@ -6,9 +6,15 @@ import 'dashboard_shell.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart' as path;
 import 'package:wifi_iot/wifi_iot.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  await Supabase.initialize(
+  url: 'https://rlpqqaknuvpwadhtjmvs.supabase.co',
+  publishableKey: 'sb_publishable_2mslXS1RHJSuk0kf_TEe9A_MIMecI0C',
+);
 
   // await BackendService.startBackend();
   runApp(const VenTwinApp());

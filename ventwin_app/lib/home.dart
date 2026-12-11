@@ -1,7 +1,7 @@
-
 import 'dart:math' as math;
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import 'mqtt_service.dart';
 
 class VenTwinDashboardScreen extends StatefulWidget {
@@ -179,13 +179,60 @@ class _VenTwinDashboardScreenState
     });
 
     // Update fan animation.
-    if (_isFanOn) {
-      _fanController.repeat();
-    } else {
-      _fanController.stop();
-      _fanController.reset();
-    }
+    // Update fan animation.
+if (_isFanOn) {
+  _fanController.repeat();
+} else {
+  _fanController.stop();
+  _fanController.reset();
+}
+
+// Save the received MQTT telemetry to Supabase.
+unawaited(_saveTelemetryToSupabase(data));
   }
+
+  // ==========================================
+// SAVE MQTT TELEMETRY TO SUPABASE
+// ==========================================
+
+Future<void> _saveTelemetryToSupabase(
+  Map<String, dynamic> data,
+) async {
+  try {
+    final supabase = Supabase.instance.client;
+
+    final temperature = data['temperature'];
+    final humidity = data['humidity'];
+
+    final tempValue = temperature is num
+        ? temperature.toDouble()
+        : double.tryParse(temperature?.toString() ?? '');
+
+    final humidityValue = humidity is num
+        ? humidity.toDouble()
+        : double.tryParse(humidity?.toString() ?? '');
+
+    if (tempValue == null || humidityValue == null) {
+      debugPrint(
+        'Supabase: Invalid temperature or humidity data.',
+      );
+      return;
+    }
+
+    await supabase.from('ventwin_telemetry').insert({
+      'device_id': data['device_id']?.toString() ?? 'device01',
+      'temperature': tempValue,
+      'humidity': humidityValue,
+      'fan': data['fan']?.toString() ?? 'OFF',
+      'button': data['button']?.toString() ?? 'UNKNOWN',
+      'mode': data['mode']?.toString() ?? 'UNKNOWN',
+    });
+
+    debugPrint('Supabase: Telemetry saved successfully!');
+  } catch (e) {
+    debugPrint('Supabase save error: $e');
+  }
+}
 
   // ==========================================
   // FAN CONTROL
