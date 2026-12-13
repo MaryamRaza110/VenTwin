@@ -8,7 +8,12 @@ import 'navigation.dart';
 import 'mqtt_service.dart';
 
 class DashboardShell extends StatefulWidget {
-  const DashboardShell({super.key});
+  final String email;
+
+  const DashboardShell({
+    super.key,
+    required this.email,
+  });
 
   @override
   State<DashboardShell> createState() => _DashboardShellState();
@@ -29,7 +34,10 @@ class _DashboardShellState extends State<DashboardShell> {
     _mqtt = MqttService();
 
     _screens = [
-      VenTwinDashboardScreen(mqtt: _mqtt),
+      VenTwinDashboardScreen(
+        mqtt: _mqtt,
+        email: widget.email,
+      ),
       StatsScreen(),
       const ProfileScreen(),
     ];

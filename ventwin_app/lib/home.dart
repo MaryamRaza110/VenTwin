@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'account_setup.dart';
 
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -8,10 +9,12 @@ import 'mqtt_service.dart';
 
 class VenTwinDashboardScreen extends StatefulWidget {
   final MqttService mqtt;
+  final String email;
 
   const VenTwinDashboardScreen({
     super.key,
     required this.mqtt,
+    required this.email,
   });
 
   @override
@@ -473,21 +476,11 @@ Timer? _supabaseSaveTimer;
   try {
     final supabase = Supabase.instance.client;
 
-    // Get the currently authenticated user.
-    final user = supabase.auth.currentUser;
+    // Use the email entered on AccountSetupScreen.
+    final email = widget.email.trim();
 
-    debugPrint('Current Supabase User ID: ${user?.id}');
-    debugPrint('Current Supabase User Email: ${user?.email}');
-
-    if (user == null) {
-      debugPrint('ERROR: No authenticated user found.');
-      return;
-    }
-
-    final email = user.email;
-
-    if (email == null || email.isEmpty) {
-      debugPrint('ERROR: User email is empty.');
+    if (email.isEmpty) {
+      debugPrint('ERROR: The email passed to the dashboard is empty.');
       return;
     }
 
@@ -502,13 +495,14 @@ Timer? _supabaseSaveTimer;
       'mode': mode,
     };
 
-    debugPrint('Data being sent to Supabase: $telemetryData');
+    debugPrint('Saving telemetry for email: $email');
+    debugPrint('Telemetry data: $telemetryData');
 
     await supabase
         .from('ventwin_telemetry')
         .insert(telemetryData);
 
-    debugPrint('Telemetry saved with email: $email');
+    debugPrint('Telemetry saved successfully for $email.');
   } catch (e) {
     debugPrint('SUPABASE INSERT ERROR: $e');
   }
