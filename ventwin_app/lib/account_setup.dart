@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'system_setup.dart';
-import 'wifi_credentials.dart';
 
 const Color venTwinNavy = Color(0xFF0E3460);
 const Color venTwinBlue = Color(0xFF3477E8);

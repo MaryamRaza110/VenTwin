@@ -110,19 +110,19 @@ Timer? _supabaseSaveTimer;
     // Update the real room's displayed temperature and humidity
     // every 10 seconds.
     _realSensorTimer = Timer.periodic(
-      const Duration(seconds: 10),
+      const Duration(seconds: 60),
       (_) => _applyLatestRealSensorData(),
     );
 
     // Update simulated rooms every second.
     _virtualRoomTimer = Timer.periodic(
-      const Duration(seconds: 1),
+      const Duration(seconds: 60),
       (_) => _updateVirtualRooms(),
     );
 
     // Save room telemetry to Supabase every 10 minutes.
     _supabaseSaveTimer = Timer.periodic(
-      const Duration(minutes: 10),
+      const Duration(minutes: 1),
       (_) => _saveAllRoomsToSupabase(),
     );
   }
@@ -294,8 +294,9 @@ Timer? _supabaseSaveTimer;
   });
 
   if (_lastRealSensorUpdate == null) {
-    _applyLatestRealSensorData();
-  }
+  _applyLatestRealSensorData();
+  _saveAllRoomsToSupabase();
+}
 
   _syncFanAnimation();
 }
@@ -461,34 +462,57 @@ Timer? _supabaseSaveTimer;
   }
 
   Future<void> _saveRoomTelemetry({
-    required String roomName,
-    required double temperature,
-    required double humidity,
-    required String fan,
-    required String button,
-    required String mode,
-    required String deviceId,
-  }) async {
-    try {
-      final supabase = Supabase.instance.client;
+  required String roomName,
+  required double temperature,
+  required double humidity,
+  required String fan,
+  required String button,
+  required String mode,
+  required String deviceId,
+}) async {
+  try {
+    final supabase = Supabase.instance.client;
 
-      await supabase.from('ventwin_telemetry').insert({
-        'device_id': deviceId,
-        'room_name': roomName,
-        'temperature': temperature,
-        'humidity': humidity,
-        'fan': fan,
-        'button': button,
-        'mode': mode,
-      });
+    // Get the currently authenticated user.
+    final user = supabase.auth.currentUser;
 
-      debugPrint('Supabase: Saved telemetry for $roomName.');
-    } catch (e) {
-      debugPrint(
-        'Supabase save error for $roomName: $e',
-      );
+    debugPrint('Current Supabase User ID: ${user?.id}');
+    debugPrint('Current Supabase User Email: ${user?.email}');
+
+    if (user == null) {
+      debugPrint('ERROR: No authenticated user found.');
+      return;
     }
+
+    final email = user.email;
+
+    if (email == null || email.isEmpty) {
+      debugPrint('ERROR: User email is empty.');
+      return;
+    }
+
+    final telemetryData = {
+      'user_email': email,
+      'device_id': deviceId,
+      'room_name': roomName,
+      'temperature': temperature,
+      'humidity': humidity,
+      'fan': fan,
+      'button': button,
+      'mode': mode,
+    };
+
+    debugPrint('Data being sent to Supabase: $telemetryData');
+
+    await supabase
+        .from('ventwin_telemetry')
+        .insert(telemetryData);
+
+    debugPrint('Telemetry saved with email: $email');
+  } catch (e) {
+    debugPrint('SUPABASE INSERT ERROR: $e');
   }
+}
 
   // =====================================================
   // CHANGE ROOM
