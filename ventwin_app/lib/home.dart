@@ -1,7 +1,9 @@
-import 'dart:math' as math;
 import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+
 import 'mqtt_service.dart';
 
 class VenTwinDashboardScreen extends StatefulWidget {
@@ -20,27 +22,62 @@ class VenTwinDashboardScreen extends StatefulWidget {
 class _VenTwinDashboardScreenState
     extends State<VenTwinDashboardScreen>
     with SingleTickerProviderStateMixin {
-
   late final MqttService _mqtt = widget.mqtt;
 
+  final PageController _pageController = PageController();
+  final math.Random _random = math.Random();
+
   bool _isConnected = false;
-  bool _isFanOn = false;
   bool _isConnecting = false;
+  bool _realFanOn = false;
+  bool? _requestedFanState;
 
-  bool? _pendingFanState;
 
-  StreamSubscription<Map<String, dynamic>>?
-      _telemetrySubscription;
-
-  Timer? _mqttRetryTimer;
-
-  double _temperature = 0.0;
-  double _humidity = 0.0;
+  double _realTemperature = 0;
+  double _realHumidity = 0;
 
   String _buttonStatus = 'NOT PRESSED';
   String _controlMode = 'AUTOMATIC';
 
+  Map<String, dynamic>? _latestRealTelemetry;
+  DateTime? _lastRealSensorUpdate;
+
+  List<String> _roomNames = ['Room 1'];
+  List<double> _virtualTemperatures = [24.0];
+  List<double> _virtualHumidities = [50.0];
+  List<bool> _virtualFanStates = [false];
+
+  int _currentRoomIndex = 0;
+  bool _roomsLoading = true;
+
+  StreamSubscription<Map<String, dynamic>>? _telemetrySubscription;
+
+  Timer? _mqttRetryTimer;
+Timer? _realSensorTimer;
+Timer? _virtualRoomTimer;
+Timer? _supabaseSaveTimer;
+
+// Timeout for ESP32 fan command confirmation.
+
+
   late final AnimationController _fanController;
+
+  bool get _isRealRoom => _currentRoomIndex == 0;
+
+  bool get _currentFanOn {
+    if (_isRealRoom) return _realFanOn;
+    return _virtualFanStates[_currentRoomIndex];
+  }
+
+  double get _currentTemperature {
+    if (_isRealRoom) return _realTemperature;
+    return _virtualTemperatures[_currentRoomIndex];
+  }
+
+  double get _currentHumidity {
+    if (_isRealRoom) return _realHumidity;
+    return _virtualHumidities[_currentRoomIndex];
+  }
 
   @override
   void initState() {
@@ -51,41 +88,140 @@ class _VenTwinDashboardScreenState
       duration: const Duration(milliseconds: 1400),
     );
 
-    // Listen for incoming MQTT messages.
     _telemetrySubscription =
         _mqtt.dataStream.listen(_handleTelemetry);
 
-    // Connect when Home screen opens.
+    _loadRooms();
     _connectMqtt();
 
-    // Retry connection every 5 seconds if disconnected.
     _mqttRetryTimer = Timer.periodic(
       const Duration(seconds: 5),
-      (timer) {
+      (_) {
         if (!mounted) return;
 
         if (!_mqtt.isConnected && !_isConnecting) {
-          debugPrint(
-            'MQTT disconnected. Retrying connection...',
-          );
           _connectMqtt();
         } else if (_mqtt.isConnected && !_isConnected) {
-          setState(() {
-            _isConnected = true;
-          });
+          setState(() => _isConnected = true);
         }
       },
     );
+
+    // Update the real room's displayed temperature and humidity
+    // every 10 seconds.
+    _realSensorTimer = Timer.periodic(
+      const Duration(seconds: 10),
+      (_) => _applyLatestRealSensorData(),
+    );
+
+    // Update simulated rooms every second.
+    _virtualRoomTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => _updateVirtualRooms(),
+    );
+
+    // Save room telemetry to Supabase every 10 minutes.
+    _supabaseSaveTimer = Timer.periodic(
+      const Duration(minutes: 10),
+      (_) => _saveAllRoomsToSupabase(),
+    );
   }
 
-  // ==========================================
+  // =====================================================
+  // LOAD ROOM NAMES FROM SUPABASE
+  // =====================================================
+
+  Future<void> _loadRooms() async {
+    try {
+      final supabase = Supabase.instance.client;
+      final user = supabase.auth.currentUser;
+
+      if (user == null) {
+        debugPrint('No logged-in user found.');
+        return;
+      }
+
+      final setup = await supabase
+          .from('VenTwin System Data')
+          .select('room_names, number_of_rooms')
+          .eq('user_id', user.id)
+          .order('created_at', ascending: false)
+          .limit(1)
+          .maybeSingle();
+
+      if (setup == null) {
+        debugPrint('No room setup found. Using Room 1.');
+        return;
+      }
+
+      final rawNames = setup['room_names'];
+      final rawCount = setup['number_of_rooms'];
+
+      final int roomCount = rawCount is num
+          ? rawCount.toInt().clamp(1, 20)
+          : 1;
+
+      final List<String> names = [];
+
+      if (rawNames is List) {
+        for (int i = 0; i < roomCount; i++) {
+          final name = i < rawNames.length
+              ? rawNames[i].toString().trim()
+              : '';
+
+          names.add(
+            name.isEmpty ? 'Room ${i + 1}' : name,
+          );
+        }
+      } else {
+        for (int i = 0; i < roomCount; i++) {
+          names.add('Room ${i + 1}');
+        }
+      }
+
+      if (!mounted) return;
+
+      setState(() {
+        _roomNames = names;
+        _virtualTemperatures = List.generate(
+          roomCount,
+          (i) => 23 + _random.nextDouble() * 5,
+        );
+        _virtualHumidities = List.generate(
+          roomCount,
+          (i) => 40 + _random.nextDouble() * 20,
+        );
+        _virtualFanStates = List<bool>.filled(
+          roomCount,
+          false,
+        );
+        _roomsLoading = false;
+      });
+
+      _syncFanAnimation();
+
+      debugPrint('Loaded rooms: $_roomNames');
+    } catch (e) {
+      debugPrint('Error loading rooms: $e');
+
+      if (mounted) {
+        setState(() => _roomsLoading = false);
+      }
+    }
+  }
+
+  // =====================================================
   // MQTT CONNECTION
-  // ==========================================
+  // =====================================================
 
   Future<void> _connectMqtt() async {
     if (_isConnecting || _mqtt.isConnected) return;
 
     _isConnecting = true;
+
+    if (mounted) {
+      setState(() {});
+    }
 
     try {
       debugPrint('Attempting MQTT connection...');
@@ -98,201 +234,304 @@ class _VenTwinDashboardScreenState
         _isConnected = connected;
       });
 
-      if (connected) {
-        debugPrint('MQTT connected successfully!');
-      } else {
-        debugPrint(
-          'MQTT connection failed. Will retry in 5 seconds.',
-        );
-      }
+      debugPrint(
+        connected
+            ? 'MQTT connected successfully!'
+            : 'MQTT connection failed.',
+      );
     } catch (e) {
-      debugPrint('MQTT Error: $e');
+      debugPrint('MQTT connection error: $e');
 
       if (mounted) {
-        setState(() {
-          _isConnected = false;
-        });
+        setState(() => _isConnected = false);
       }
     } finally {
       _isConnecting = false;
+
+      if (mounted) {
+        setState(() {});
+      }
     }
   }
 
-  // ==========================================
-  // RECEIVE TELEMETRY
-  // ==========================================
+  // =====================================================
+  // RECEIVE REAL ESP32 MQTT TELEMETRY
+  // =====================================================
 
   void _handleTelemetry(Map<String, dynamic> data) {
+  if (!mounted) return;
+
+  debugPrint('Dashboard received telemetry: $data');
+
+  _latestRealTelemetry = Map<String, dynamic>.from(data);
+
+  final fanValue = data['fan']?.toString().trim().toUpperCase();
+
+  setState(() {
+    _isConnected = true;
+
+    if (fanValue == 'ON' || fanValue == 'OFF') {
+      final telemetryFanState = fanValue == 'ON';
+
+      if (_requestedFanState != null) {
+        // Ignore an old state until telemetry matches the
+        // latest command sent from the app.
+        if (telemetryFanState == _requestedFanState) {
+          _requestedFanState = null;
+          _realFanOn = telemetryFanState;
+        }
+      } else {
+        // When the physical button is used, accept ESP32 telemetry.
+        _realFanOn = telemetryFanState;
+      }
+    }
+
+    _buttonStatus =
+        data['button']?.toString() ?? _buttonStatus;
+
+    _controlMode =
+        data['mode']?.toString() ?? _controlMode;
+  });
+
+  if (_lastRealSensorUpdate == null) {
+    _applyLatestRealSensorData();
+  }
+
+  _syncFanAnimation();
+}
+
+  void _applyLatestRealSensorData() {
+    if (!mounted || _latestRealTelemetry == null) return;
+
+    final data = _latestRealTelemetry!;
+
+    final temp = _toDouble(data['temperature']);
+    final humidity = _toDouble(data['humidity']);
+
+    if (temp == null || humidity == null) return;
+
+    setState(() {
+      _realTemperature = temp;
+      _realHumidity = humidity;
+      _lastRealSensorUpdate = DateTime.now();
+    });
+  }
+
+  double? _toDouble(dynamic value) {
+    if (value is num) return value.toDouble();
+    return double.tryParse(value?.toString() ?? '');
+  }
+
+  // =====================================================
+  // UPDATE VIRTUAL ROOMS
+  // =====================================================
+
+  void _updateVirtualRooms() {
+    if (!mounted || _roomNames.length <= 1) return;
+
+    setState(() {
+      for (int i = 1; i < _roomNames.length; i++) {
+        // Small random changes make the simulated values
+        // move naturally instead of jumping too much.
+        _virtualTemperatures[i] +=
+            (_random.nextDouble() - 0.5) * 0.6;
+
+        _virtualHumidities[i] +=
+            (_random.nextDouble() - 0.5) * 2.0;
+
+        _virtualTemperatures[i] =
+            _virtualTemperatures[i].clamp(18.0, 35.0);
+
+        _virtualHumidities[i] =
+            _virtualHumidities[i].clamp(25.0, 80.0);
+      }
+    });
+  }
+
+  // =====================================================
+  // FAN ANIMATION
+  // =====================================================
+
+  void _syncFanAnimation() {
     if (!mounted) return;
 
-    debugPrint('Dashboard received telemetry: $data');
-
-    final tempValue = data['temperature'];
-    final humidityValue = data['humidity'];
-
-    final newTemperature = tempValue is num
-        ? tempValue.toDouble()
-        : double.tryParse(
-            tempValue?.toString() ?? '',
-          );
-
-    final newHumidity = humidityValue is num
-        ? humidityValue.toDouble()
-        : double.tryParse(
-            humidityValue?.toString() ?? '',
-          );
-
-    final reportedFanOn = data['fan'] == 'ON';
-
-    bool updateFanState = true;
-
-    if (_pendingFanState != null) {
-      if (reportedFanOn == _pendingFanState) {
-        // ESP32 confirmed the mobile command.
-        _pendingFanState = null;
-      } else {
-        // Ignore outdated fan status.
-        updateFanState = false;
+    if (_currentFanOn) {
+      if (!_fanController.isAnimating) {
+        _fanController.repeat();
       }
-    }
-
-    setState(() {
-      if (newTemperature != null) {
-        _temperature = newTemperature;
-      }
-
-      if (newHumidity != null) {
-        _humidity = newHumidity;
-      }
-
-      if (updateFanState && data.containsKey('fan')) {
-        _isFanOn = reportedFanOn;
-      }
-
-      _buttonStatus =
-          data['button']?.toString() ?? _buttonStatus;
-
-      _controlMode =
-          data['mode']?.toString() ?? _controlMode;
-
-      _isConnected = true;
-    });
-
-    // Update fan animation.
-    // Update fan animation.
-if (_isFanOn) {
-  _fanController.repeat();
-} else {
-  _fanController.stop();
-  _fanController.reset();
-}
-
-// Save the received MQTT telemetry to Supabase.
-unawaited(_saveTelemetryToSupabase(data));
-  }
-
-  // ==========================================
-// SAVE MQTT TELEMETRY TO SUPABASE
-// ==========================================
-
-Future<void> _saveTelemetryToSupabase(
-  Map<String, dynamic> data,
-) async {
-  try {
-    final supabase = Supabase.instance.client;
-
-    final temperature = data['temperature'];
-    final humidity = data['humidity'];
-
-    final tempValue = temperature is num
-        ? temperature.toDouble()
-        : double.tryParse(temperature?.toString() ?? '');
-
-    final humidityValue = humidity is num
-        ? humidity.toDouble()
-        : double.tryParse(humidity?.toString() ?? '');
-
-    if (tempValue == null || humidityValue == null) {
-      debugPrint(
-        'Supabase: Invalid temperature or humidity data.',
-      );
-      return;
-    }
-
-    await supabase.from('ventwin_telemetry').insert({
-      'device_id': data['device_id']?.toString() ?? 'device01',
-      'temperature': tempValue,
-      'humidity': humidityValue,
-      'fan': data['fan']?.toString() ?? 'OFF',
-      'button': data['button']?.toString() ?? 'UNKNOWN',
-      'mode': data['mode']?.toString() ?? 'UNKNOWN',
-    });
-
-    debugPrint('Supabase: Telemetry saved successfully!');
-  } catch (e) {
-    debugPrint('Supabase save error: $e');
-  }
-}
-
-  // ==========================================
-  // FAN CONTROL
-  // ==========================================
-
-  void _toggleFan() {
-    if (!_isConnected) {
-      debugPrint('MQTT is not connected.');
-      return;
-    }
-
-    final newFanState = !_isFanOn;
-
-    // Wait for ESP32 confirmation.
-    _pendingFanState = newFanState;
-
-    // Update dashboard immediately.
-    setState(() {
-      _isFanOn = newFanState;
-    });
-
-    if (newFanState) {
-      _fanController.repeat();
     } else {
       _fanController.stop();
       _fanController.reset();
     }
+  }
 
-    _mqtt.publishFanCommand(newFanState);
+  // =====================================================
+  // FAN CONTROL
+  // =====================================================
+
+  void _toggleFan() {
+    if (_isRealRoom) {
+      _toggleRealFan();
+    } else {
+      _toggleVirtualFan();
+    }
+  }
+
+  void _toggleRealFan() {
+  if (!_mqtt.isConnected || !_isConnected) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('MQTT is not connected.'),
+      ),
+    );
+    return;
+  }
+
+  final requestedState = !_realFanOn;
+
+  // Remember the requested state so old telemetry cannot overwrite it.
+  _requestedFanState = requestedState;
+
+  // Update the app immediately.
+  setState(() {
+    _realFanOn = requestedState;
+  });
+
+  _syncFanAnimation();
+
+  // Send the command to the physical fan.
+  try {
+    _mqtt.publishFanCommand(requestedState);
 
     debugPrint(
-      'Command sent: ${newFanState ? 'ON' : 'OFF'}',
+      'Fan command sent: ${requestedState ? 'ON' : 'OFF'}',
     );
+  } catch (e) {
+    debugPrint('MQTT publishing error: $e');
+  }
+}
+
+  void _toggleVirtualFan() {
+    setState(() {
+      _virtualFanStates[_currentRoomIndex] =
+          !_virtualFanStates[_currentRoomIndex];
+    });
+
+    _syncFanAnimation();
   }
 
-  // ==========================================
+  // =====================================================
+  // SAVE ALL ROOMS TO SUPABASE EVERY 10 MINUTES
+  // =====================================================
+
+  Future<void> _saveAllRoomsToSupabase() async {
+    if (!mounted) return;
+
+    for (int i = 0; i < _roomNames.length; i++) {
+      final isReal = i == 0;
+
+      final temperature = isReal
+          ? _realTemperature
+          : _virtualTemperatures[i];
+
+      final humidity = isReal
+          ? _realHumidity
+          : _virtualHumidities[i];
+
+      final fanOn = isReal
+          ? _realFanOn
+          : _virtualFanStates[i];
+
+      // Do not save empty initial sensor readings.
+      if (isReal &&
+          _latestRealTelemetry == null) {
+        continue;
+      }
+
+      await _saveRoomTelemetry(
+        roomName: _roomNames[i],
+        temperature: temperature,
+        humidity: humidity,
+        fan: fanOn ? 'ON' : 'OFF',
+        button: isReal ? _buttonStatus : 'VIRTUAL',
+        mode: isReal ? _controlMode : 'VIRTUAL',
+        deviceId: isReal ? 'device01' : 'virtual_room_${i + 1}',
+      );
+    }
+  }
+
+  Future<void> _saveRoomTelemetry({
+    required String roomName,
+    required double temperature,
+    required double humidity,
+    required String fan,
+    required String button,
+    required String mode,
+    required String deviceId,
+  }) async {
+    try {
+      final supabase = Supabase.instance.client;
+
+      await supabase.from('ventwin_telemetry').insert({
+        'device_id': deviceId,
+        'room_name': roomName,
+        'temperature': temperature,
+        'humidity': humidity,
+        'fan': fan,
+        'button': button,
+        'mode': mode,
+      });
+
+      debugPrint('Supabase: Saved telemetry for $roomName.');
+    } catch (e) {
+      debugPrint(
+        'Supabase save error for $roomName: $e',
+      );
+    }
+  }
+
+  // =====================================================
+  // CHANGE ROOM
+  // =====================================================
+
+  void _onRoomChanged(int index) {
+    if (!mounted) return;
+
+    setState(() {
+      _currentRoomIndex = index;
+    });
+
+    _syncFanAnimation();
+  }
+
+  // =====================================================
   // DISPOSE
-  // ==========================================
+  // =====================================================
 
   @override
-  void dispose() {
-    _mqttRetryTimer?.cancel();
-    _telemetrySubscription?.cancel();
-    
-    _fanController.dispose();
+void dispose() {
+  _mqttRetryTimer?.cancel();
+  _realSensorTimer?.cancel();
+  _virtualRoomTimer?.cancel();
+  _supabaseSaveTimer?.cancel();
+  // _fanCommandTimeout?.cancel();
 
-    super.dispose();
-  }
+  _telemetrySubscription?.cancel();
+  _pageController.dispose();
+  _fanController.dispose();
 
-  // ==========================================
+  super.dispose();
+}
+
+  // =====================================================
   // DASHBOARD UI
-  // ==========================================
+  // =====================================================
 
   @override
   Widget build(BuildContext context) {
     const navyColor = Color(0xFF0E3460);
     const mutedText = Color(0xFF5D6B7E);
     const greenDot = Color(0xFF158A3E);
-    const greenBadgeBg = Color(0xFFDFF3E3);
-    const greenStatusCardBg = Color(0xFFE7F5E9);
 
     return Scaffold(
       backgroundColor: const Color(0xFFF6F9FE),
@@ -303,37 +542,31 @@ Future<void> _saveTelemetryToSupabase(
               painter: _DashboardBackgroundPainter(),
             ),
           ),
-
           SafeArea(
             bottom: false,
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(
-                16, 10, 16, 16,
-              ),
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(
-                    maxWidth: 440,
-                  ),
-                  child: Column(
-                    crossAxisAlignment:
-                        CrossAxisAlignment.stretch,
-                    children: [
-
-                      // HEADER
-                      Row(
-                        crossAxisAlignment:
-                            CrossAxisAlignment.center,
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(
+                  maxWidth: 480,
+                ),
+                child: Column(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(
+                        16,
+                        10,
+                        16,
+                        12,
+                      ),
+                      child: Row(
                         children: [
                           const _MiniBrandMark(size: 62),
-
                           const SizedBox(width: 10),
-
-                          Expanded(
+                          const Expanded(
                             child: Column(
                               crossAxisAlignment:
                                   CrossAxisAlignment.start,
-                              children: const [
+                              children: [
                                 Text(
                                   'VenTwin',
                                   style: TextStyle(
@@ -348,8 +581,7 @@ Future<void> _saveTelemetryToSupabase(
                                 Text(
                                   'Smart Ventilation System',
                                   maxLines: 1,
-                                  overflow:
-                                      TextOverflow.ellipsis,
+                                  overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
                                     fontSize: 14,
                                     color: mutedText,
@@ -358,20 +590,17 @@ Future<void> _saveTelemetryToSupabase(
                               ],
                             ),
                           ),
-
                           const SizedBox(width: 8),
-
                           GestureDetector(
                             onTap: _connectMqtt,
                             child: Container(
-                              padding:
-                                  const EdgeInsets.symmetric(
-                                horizontal: 14,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
                                 vertical: 9,
                               ),
                               decoration: BoxDecoration(
                                 color: _isConnected
-                                    ? greenBadgeBg
+                                    ? const Color(0xFFDFF3E3)
                                     : const Color(0xFFFEE2E2),
                                 borderRadius:
                                     BorderRadius.circular(24),
@@ -390,9 +619,7 @@ Future<void> _saveTelemetryToSupabase(
                                     decoration: BoxDecoration(
                                       color: _isConnected
                                           ? greenDot
-                                          : const Color(
-                                              0xFFDC2626,
-                                            ),
+                                          : const Color(0xFFDC2626),
                                       shape: BoxShape.circle,
                                     ),
                                   ),
@@ -404,14 +631,11 @@ Future<void> _saveTelemetryToSupabase(
                                             ? 'Connected'
                                             : 'Offline'),
                                     style: TextStyle(
-                                      fontSize: 15,
-                                      fontWeight:
-                                          FontWeight.w500,
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w500,
                                       color: _isConnected
                                           ? navyColor
-                                          : const Color(
-                                              0xFF991B1B,
-                                            ),
+                                          : const Color(0xFF991B1B),
                                     ),
                                   ),
                                 ],
@@ -420,288 +644,26 @@ Future<void> _saveTelemetryToSupabase(
                           ),
                         ],
                       ),
+                    ),
 
-                      const SizedBox(height: 18),
-
-                      // FAN CONTROL CARD
-                      Container(
-                        padding:
-                            const EdgeInsets.fromLTRB(
-                          16, 22, 16, 22,
+                    if (_roomsLoading)
+                      const Expanded(
+                        child: Center(
+                          child: CircularProgressIndicator(),
                         ),
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFE5EEFA)
-                              .withValues(alpha: 0.88),
-                          borderRadius:
-                              BorderRadius.circular(26),
-                          boxShadow: [
-                            BoxShadow(
-                              color: const Color(0xFF1A3B6E)
-                                  .withValues(alpha: 0.06),
-                              blurRadius: 20,
-                              offset: const Offset(0, 8),
-                            ),
-                          ],
-                        ),
-                        child: Column(
-                          children: [
-                            SizedBox(
-                              height: 215,
-                              child: Center(
-                                child: CustomPaint(
-                                  size: const Size(310, 210),
-                                  painter: _AirflowArcsPainter(
-                                    active: _isFanOn,
-                                  ),
-                                  child: Center(
-                                    child: _FanDialWidget(
-                                      controller: _fanController,
-                                      isFanOn: _isFanOn,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-
-                            const SizedBox(height: 14),
-
-                            Container(
-                              padding:
-                                  const EdgeInsets.symmetric(
-                                horizontal: 24,
-                                vertical: 9,
-                              ),
-                              decoration: BoxDecoration(
-                                color: _isFanOn
-                                    ? const Color(0xFFD6EEDB)
-                                    : const Color(0xFFE2E8F0),
-                                borderRadius:
-                                    BorderRadius.circular(24),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Container(
-                                    width: 11,
-                                    height: 11,
-                                    decoration: BoxDecoration(
-                                      color: _isFanOn
-                                          ? greenDot
-                                          : const Color(
-                                              0xFF64748B,
-                                            ),
-                                      shape: BoxShape.circle,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Text(
-                                    _isFanOn
-                                        ? 'Fan is ON'
-                                        : 'Fan is OFF',
-                                    style: const TextStyle(
-                                      fontSize: 21,
-                                      fontWeight:
-                                          FontWeight.w600,
-                                      color: navyColor,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-
-                            const SizedBox(height: 16),
-
-                            SizedBox(
-                              width: double.infinity,
-                              height: 58,
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  borderRadius:
-                                      BorderRadius.circular(29),
-                                  gradient:
-                                      const LinearGradient(
-                                    begin: Alignment.centerLeft,
-                                    end: Alignment.centerRight,
-                                    colors: [
-                                      Color(0xFF2858B8),
-                                      Color(0xFF3E7BF0),
-                                    ],
-                                  ),
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color:
-                                          const Color(0xFF2858B8)
-                                              .withValues(
-                                                  alpha: 0.28),
-                                      blurRadius: 14,
-                                      offset: const Offset(0, 6),
-                                    ),
-                                  ],
-                                ),
-                                child: ElevatedButton(
-                                  onPressed: _isConnected
-                                      ? _toggleFan
-                                      : null,
-                                  style:
-                                      ElevatedButton.styleFrom(
-                                    backgroundColor:
-                                        Colors.transparent,
-                                    shadowColor:
-                                        Colors.transparent,
-                                    foregroundColor:
-                                        Colors.white,
-                                    shape:
-                                        RoundedRectangleBorder(
-                                      borderRadius:
-                                          BorderRadius.circular(
-                                              29),
-                                    ),
-                                  ),
-                                  child: Row(
-                                    mainAxisAlignment:
-                                        MainAxisAlignment.center,
-                                    children: [
-                                      const Icon(
-                                        Icons.touch_app,
-                                        size: 28,
-                                      ),
-                                      const SizedBox(width: 12),
-                                      Text(
-                                        _isFanOn
-                                            ? 'TURN OFF'
-                                            : 'TURN ON',
-                                        style: const TextStyle(
-                                          fontSize: 22,
-                                          fontWeight:
-                                              FontWeight.w600,
-                                          letterSpacing: 0.2,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
+                      )
+                    else
+                      Expanded(
+                        child: PageView.builder(
+                          controller: _pageController,
+                          itemCount: _roomNames.length,
+                          onPageChanged: _onRoomChanged,
+                          itemBuilder: (context, index) {
+                            return _buildRoomPage(index);
+                          },
                         ),
                       ),
-
-                      const SizedBox(height: 16),
-
-                      // TEMPERATURE AND HUMIDITY
-                      Row(
-                        children: [
-                          Expanded(
-                            child: _MetricCard(
-                              leading:
-                                  const _ThermometerIcon(),
-                              label: 'Temperature',
-                              value:
-                                  '${_temperature.toStringAsFixed(1)} °C',
-                              valueColor: navyColor,
-                            ),
-                          ),
-
-                          const SizedBox(width: 14),
-
-                          Expanded(
-                            child: _MetricCard(
-                              leading: const _DropletIcon(),
-                              label: 'Humidity',
-                              value:
-                                  '${_humidity.toStringAsFixed(0)}%',
-                              valueColor: navyColor,
-                            ),
-                          ),
-                        ],
-                      ),
-
-                      const SizedBox(height: 16),
-
-                      // FAN STATUS CARD
-                      Container(
-                        padding:
-                            const EdgeInsets.symmetric(
-                          horizontal: 18,
-                          vertical: 14,
-                        ),
-                        decoration: BoxDecoration(
-                          color: _isFanOn
-                              ? greenStatusCardBg
-                              : const Color(0xFFF1F5F9),
-                          borderRadius:
-                              BorderRadius.circular(22),
-                          border: Border.all(
-                            color: _isFanOn
-                                ? const Color(0xFFD5EAD8)
-                                : const Color(0xFFE2E8F0),
-                          ),
-                          boxShadow: [
-                            BoxShadow(
-                              color: const Color(0xFF1A3B6E)
-                                  .withValues(alpha: 0.05),
-                              blurRadius: 14,
-                              offset: const Offset(0, 5),
-                            ),
-                          ],
-                        ),
-                        child: Row(
-                          children: [
-                            Container(
-                              width: 60,
-                              height: 60,
-                              decoration: BoxDecoration(
-                                color: _isFanOn
-                                    ? const Color(0xFFD8E8FA)
-                                    : const Color(0xFFE2E8F0),
-                                shape: BoxShape.circle,
-                              ),
-                              child: Icon(
-                                Icons.power_settings_new,
-                                size: 34,
-                                color: _isFanOn
-                                    ? const Color(0xFF2858B8)
-                                    : const Color(0xFF64748B),
-                              ),
-                            ),
-
-                            const SizedBox(width: 16),
-
-                            Column(
-                              crossAxisAlignment:
-                                  CrossAxisAlignment.start,
-                              children: [
-                                const Text(
-                                  'Fan Status',
-                                  style: TextStyle(
-                                    fontSize: 17,
-                                    color: mutedText,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  _isFanOn ? 'ON' : 'OFF',
-                                  style: TextStyle(
-                                    fontSize: 30,
-                                    fontWeight:
-                                        FontWeight.w700,
-                                    color: _isFanOn
-                                        ? const Color(
-                                            0xFF1B8A3E,
-                                          )
-                                        : const Color(
-                                            0xFF64748B,
-                                          ),
-                                    height: 1.05,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
+                  ],
                 ),
               ),
             ),
@@ -710,11 +672,385 @@ Future<void> _saveTelemetryToSupabase(
       ),
     );
   }
+
+  // =====================================================
+  // INDIVIDUAL ROOM PAGE
+  // =====================================================
+
+  Widget _buildRoomPage(int index) {
+    final bool isReal = index == 0;
+    final bool fanOn = isReal
+        ? _realFanOn
+        : _virtualFanStates[index];
+
+    final double temperature = isReal
+        ? _realTemperature
+        : _virtualTemperatures[index];
+
+    final double humidity = isReal
+        ? _realHumidity
+        : _virtualHumidities[index];
+
+    const navyColor = Color(0xFF0E3460);
+    const mutedText = Color(0xFF5D6B7E);
+    const greenDot = Color(0xFF158A3E);
+
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // ROOM NAME
+          Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 18,
+              vertical: 14,
+            ),
+            decoration: BoxDecoration(
+              color: Colors.white.withValues(alpha: 0.94),
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(
+                color: const Color(0xFFDCE7F5),
+              ),
+            ),
+            child: Row(
+              children: [
+                const Icon(
+                  Icons.meeting_room_outlined,
+                  color: Color(0xFF2858B8),
+                  size: 25,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    _roomNames[index],
+                    style: const TextStyle(
+                      fontSize: 21,
+                      fontWeight: FontWeight.w700,
+                      color: navyColor,
+                    ),
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: isReal
+                        ? const Color(0xFFDFF3E3)
+                        : const Color(0xFFE5EEFA),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(
+                    isReal ? 'REAL DEVICE' : 'VIRTUAL',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      color: isReal
+                          ? greenDot
+                          : const Color(0xFF2858B8),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 14),
+
+          // FAN CONTROL CARD
+          Container(
+            padding: const EdgeInsets.fromLTRB(
+              16,
+              20,
+              16,
+              22,
+            ),
+            decoration: BoxDecoration(
+              color: const Color(0xFFE5EEFA)
+                  .withValues(alpha: 0.88),
+              borderRadius: BorderRadius.circular(26),
+              boxShadow: [
+                BoxShadow(
+                  color: const Color(0xFF1A3B6E)
+                      .withValues(alpha: 0.06),
+                  blurRadius: 20,
+                  offset: const Offset(0, 8),
+                ),
+              ],
+            ),
+            child: Column(
+              children: [
+                SizedBox(
+                  height: 215,
+                  child: Center(
+                    child: CustomPaint(
+                      size: const Size(310, 210),
+                      painter: _AirflowArcsPainter(
+                        active: fanOn,
+                      ),
+                      child: Center(
+                        child: _FanDialWidget(
+                          controller: _fanController,
+                          isFanOn: fanOn,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+
+                const SizedBox(height: 14),
+
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 24,
+                    vertical: 9,
+                  ),
+                  decoration: BoxDecoration(
+                    color: fanOn
+                        ? const Color(0xFFD6EEDB)
+                        : const Color(0xFFE2E8F0),
+                    borderRadius: BorderRadius.circular(24),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 11,
+                        height: 11,
+                        decoration: BoxDecoration(
+                          color: fanOn
+                              ? greenDot
+                              : const Color(0xFF64748B),
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Text(
+                        fanOn ? 'Fan is ON' : 'Fan is OFF',
+                        style: const TextStyle(
+                          fontSize: 21,
+                          fontWeight: FontWeight.w600,
+                          color: navyColor,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+
+                const SizedBox(height: 16),
+
+                SizedBox(
+                  width: double.infinity,
+                  height: 58,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(29),
+                      gradient: const LinearGradient(
+                        begin: Alignment.centerLeft,
+                        end: Alignment.centerRight,
+                        colors: [
+                          Color(0xFF2858B8),
+                          Color(0xFF3E7BF0),
+                        ],
+                      ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: const Color(0xFF2858B8)
+                              .withValues(alpha: 0.28),
+                          blurRadius: 14,
+                          offset: const Offset(0, 6),
+                        ),
+                      ],
+                    ),
+                    child: ElevatedButton(
+                      onPressed: isReal
+    ? (_isConnected ? _toggleFan : null)
+    : _toggleFan,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: Colors.transparent,
+                        disabledBackgroundColor:
+                            Colors.transparent,
+                        shadowColor: Colors.transparent,
+                        foregroundColor: Colors.white,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(29),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisAlignment:
+                            MainAxisAlignment.center,
+                        children: [
+                          const Icon(
+                            Icons.touch_app,
+                            size: 28,
+                          ),
+                          const SizedBox(width: 12),
+                          Text(
+  fanOn ? 'TURN OFF' : 'TURN ON',
+  style: const TextStyle(
+    fontSize: 19,
+    fontWeight: FontWeight.w600,
+    letterSpacing: 0.2,
+  ),
+),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+
+                
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 16),
+
+          // TEMPERATURE AND HUMIDITY
+          Row(
+            children: [
+              Expanded(
+                child: _MetricCard(
+                  leading: const _ThermometerIcon(),
+                  label: 'Temperature',
+                  value: '${temperature.toStringAsFixed(1)} °C',
+                  valueColor: navyColor,
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: _MetricCard(
+                  leading: const _DropletIcon(),
+                  label: 'Humidity',
+                  value: '${humidity.toStringAsFixed(0)}%',
+                  valueColor: navyColor,
+                ),
+              ),
+            ],
+          ),
+
+          const SizedBox(height: 16),
+
+          // FAN STATUS
+          Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 18,
+              vertical: 14,
+            ),
+            decoration: BoxDecoration(
+              color: fanOn
+                  ? const Color(0xFFE7F5E9)
+                  : const Color(0xFFF1F5F9),
+              borderRadius: BorderRadius.circular(22),
+              border: Border.all(
+                color: fanOn
+                    ? const Color(0xFFD5EAD8)
+                    : const Color(0xFFE2E8F0),
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: const Color(0xFF1A3B6E)
+                      .withValues(alpha: 0.05),
+                  blurRadius: 14,
+                  offset: const Offset(0, 5),
+                ),
+              ],
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 60,
+                  height: 60,
+                  decoration: BoxDecoration(
+                    color: fanOn
+                        ? const Color(0xFFD8E8FA)
+                        : const Color(0xFFE2E8F0),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(
+                    Icons.power_settings_new,
+                    size: 34,
+                    color: fanOn
+                        ? const Color(0xFF2858B8)
+                        : const Color(0xFF64748B),
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Fan Status',
+                      style: TextStyle(
+                        fontSize: 17,
+                        color: mutedText,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      fanOn ? 'ON' : 'OFF',
+                      style: TextStyle(
+                        fontSize: 30,
+                        fontWeight: FontWeight.w700,
+                        color: fanOn
+                            ? const Color(0xFF1B8A3E)
+                            : const Color(0xFF64748B),
+                        height: 1.05,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 18),
+
+          // ROOM PAGE INDICATOR
+          if (_roomNames.length > 1) ...[
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: List.generate(
+                _roomNames.length,
+                (i) => AnimatedContainer(
+                  duration: const Duration(milliseconds: 200),
+                  margin: const EdgeInsets.symmetric(
+                    horizontal: 4,
+                  ),
+                  width: i == _currentRoomIndex ? 24 : 8,
+                  height: 8,
+                  decoration: BoxDecoration(
+                    color: i == _currentRoomIndex
+                        ? const Color(0xFF2858B8)
+                        : const Color(0xFFB7C7DC),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Swipe left or right to change rooms',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: mutedText,
+                fontSize: 12,
+              ),
+            ),
+          ],
+
+          const SizedBox(height: 12),
+        ],
+      ),
+    );
+  }
 }
 
-// ==========================================
+// =====================================================
 // METRIC CARD
-// ==========================================
+// =====================================================
 
 class _MetricCard extends StatelessWidget {
   const _MetricCard({
@@ -754,8 +1090,7 @@ class _MetricCard extends StatelessWidget {
           const SizedBox(width: 10),
           Expanded(
             child: Column(
-              crossAxisAlignment:
-                  CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
                   label,
@@ -789,9 +1124,9 @@ class _MetricCard extends StatelessWidget {
   }
 }
 
-// ==========================================
+// =====================================================
 // FAN DIAL
-// ==========================================
+// =====================================================
 
 class _FanDialWidget extends StatelessWidget {
   const _FanDialWidget({
@@ -847,9 +1182,7 @@ class _FanDialWidget extends StatelessWidget {
 }
 
 class _FanBladesPainter extends CustomPainter {
-  const _FanBladesPainter({
-    required this.isFanOn,
-  });
+  const _FanBladesPainter({required this.isFanOn});
 
   final bool isFanOn;
 
@@ -859,15 +1192,12 @@ class _FanBladesPainter extends CustomPainter {
       size.width / 2,
       size.height / 2,
     );
-
     final r = size.width / 2;
 
-    final bladeColor = isFanOn
-        ? const Color(0xFF215AB8)
-        : const Color(0xFF7C8DA6);
-
     final bladePaint = Paint()
-      ..color = bladeColor
+      ..color = isFanOn
+          ? const Color(0xFF215AB8)
+          : const Color(0xFF7C8DA6)
       ..style = PaintingStyle.fill;
 
     for (int i = 0; i < 4; i++) {
@@ -878,20 +1208,14 @@ class _FanBladesPainter extends CustomPainter {
       final path = Path()
         ..moveTo(0, -r * 0.06)
         ..cubicTo(
-          r * 0.12,
-          -r * 0.84,
-          r * 0.78,
-          -r * 0.78,
-          r * 0.70,
-          -r * 0.14,
+          r * 0.12, -r * 0.84,
+          r * 0.78, -r * 0.78,
+          r * 0.70, -r * 0.14,
         )
         ..cubicTo(
-          r * 0.58,
-          r * 0.08,
-          r * 0.18,
-          r * 0.08,
-          0,
-          0,
+          r * 0.58, r * 0.08,
+          r * 0.18, r * 0.08,
+          0, 0,
         )
         ..close();
 
@@ -900,7 +1224,6 @@ class _FanBladesPainter extends CustomPainter {
     }
 
     canvas.drawCircle(center, r * 0.15, bladePaint);
-
     canvas.drawCircle(
       center,
       r * 0.06,
@@ -911,19 +1234,15 @@ class _FanBladesPainter extends CustomPainter {
   @override
   bool shouldRepaint(
     covariant _FanBladesPainter oldDelegate,
-  ) {
-    return oldDelegate.isFanOn != isFanOn;
-  }
+  ) => oldDelegate.isFanOn != isFanOn;
 }
 
-// ==========================================
+// =====================================================
 // AIRFLOW ARCS
-// ==========================================
+// =====================================================
 
 class _AirflowArcsPainter extends CustomPainter {
-  const _AirflowArcsPainter({
-    required this.active,
-  });
+  const _AirflowArcsPainter({required this.active});
 
   final bool active;
 
@@ -931,10 +1250,8 @@ class _AirflowArcsPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final paint = Paint()
       ..color = active
-          ? const Color(0xFF9EC2F5)
-              .withValues(alpha: 0.75)
-          : const Color(0xFFCBD5E1)
-              .withValues(alpha: 0.55)
+          ? const Color(0xFF9EC2F5).withValues(alpha: 0.75)
+          : const Color(0xFFCBD5E1).withValues(alpha: 0.55)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 6.5
       ..strokeCap = StrokeCap.round;
@@ -948,25 +1265,15 @@ class _AirflowArcsPainter extends CustomPainter {
       final radius = 124.0 + i * 16.0;
 
       canvas.drawArc(
-        Rect.fromCircle(
-          center: center,
-          radius: radius,
-        ),
+        Rect.fromCircle(center: center, radius: radius),
         math.pi * 0.82,
         math.pi * 0.36,
         false,
         paint,
       );
-    }
-
-    for (int i = 0; i < 2; i++) {
-      final radius = 124.0 + i * 16.0;
 
       canvas.drawArc(
-        Rect.fromCircle(
-          center: center,
-          radius: radius,
-        ),
+        Rect.fromCircle(center: center, radius: radius),
         -math.pi * 0.18,
         math.pi * 0.36,
         false,
@@ -978,14 +1285,12 @@ class _AirflowArcsPainter extends CustomPainter {
   @override
   bool shouldRepaint(
     covariant _AirflowArcsPainter oldDelegate,
-  ) {
-    return oldDelegate.active != active;
-  }
+  ) => oldDelegate.active != active;
 }
 
-// ==========================================
+// =====================================================
 // THERMOMETER ICON
-// ==========================================
+// =====================================================
 
 class _ThermometerIcon extends StatelessWidget {
   const _ThermometerIcon();
@@ -1036,7 +1341,6 @@ class _ThermometerPainter extends CustomPainter {
       stemRect,
       Paint()..color = Colors.white,
     );
-
     canvas.drawRRect(stemRect, outlinePaint);
 
     canvas.drawCircle(
@@ -1065,14 +1369,12 @@ class _ThermometerPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(
-    covariant CustomPainter oldDelegate,
-  ) => false;
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
-// ==========================================
+// =====================================================
 // DROPLET ICON
-// ==========================================
+// =====================================================
 
 class _DropletIcon extends StatelessWidget {
   const _DropletIcon();
@@ -1100,20 +1402,14 @@ class _DropletPainter extends CustomPainter {
     final dropPath = Path()
       ..moveTo(w * 0.5, h * 0.06)
       ..cubicTo(
-        w * 0.88,
-        h * 0.46,
-        w * 0.94,
-        h * 0.88,
-        w * 0.5,
-        h * 0.94,
+        w * 0.88, h * 0.46,
+        w * 0.94, h * 0.88,
+        w * 0.5, h * 0.94,
       )
       ..cubicTo(
-        w * 0.06,
-        h * 0.88,
-        w * 0.12,
-        h * 0.46,
-        w * 0.5,
-        h * 0.06,
+        w * 0.06, h * 0.88,
+        w * 0.12, h * 0.46,
+        w * 0.5, h * 0.06,
       )
       ..close();
 
@@ -1149,19 +1445,15 @@ class _DropletPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(
-    covariant CustomPainter oldDelegate,
-  ) => false;
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
-// ==========================================
+// =====================================================
 // MINI BRAND MARK
-// ==========================================
+// =====================================================
 
 class _MiniBrandMark extends StatelessWidget {
-  const _MiniBrandMark({
-    this.size = 62,
-  });
+  const _MiniBrandMark({this.size = 62});
 
   final double size;
 
@@ -1187,10 +1479,7 @@ class _MiniBrandPainter extends CustomPainter {
     final w = size.width;
     final h = size.height;
 
-    final wifiCenter = Offset(
-      w * 0.72,
-      h * 0.32,
-    );
+    final wifiCenter = Offset(w * 0.72, h * 0.32);
 
     final wifiPaint = Paint()
       ..color = blue
@@ -1218,17 +1507,13 @@ class _MiniBrandPainter extends CustomPainter {
       ..lineTo(w * 0.22, h * 0.39)
       ..lineTo(w * 0.22, h * 0.76)
       ..quadraticBezierTo(
-        w * 0.22,
-        h * 0.84,
-        w * 0.30,
-        h * 0.84,
+        w * 0.22, h * 0.84,
+        w * 0.30, h * 0.84,
       )
       ..lineTo(w * 0.68, h * 0.84)
       ..quadraticBezierTo(
-        w * 0.76,
-        h * 0.84,
-        w * 0.76,
-        h * 0.76,
+        w * 0.76, h * 0.84,
+        w * 0.76, h * 0.76,
       )
       ..lineTo(w * 0.76, h * 0.45);
 
@@ -1242,38 +1527,25 @@ class _MiniBrandPainter extends CustomPainter {
         ..strokeJoin = StrokeJoin.round,
     );
 
-    final fanCenter = Offset(
-      w * 0.48,
-      h * 0.54,
-    );
-
+    final fanCenter = Offset(w * 0.48, h * 0.54);
     final fanPaint = Paint()..color = navy;
 
     for (int i = 0; i < 4; i++) {
       canvas.save();
-      canvas.translate(
-        fanCenter.dx,
-        fanCenter.dy,
-      );
+      canvas.translate(fanCenter.dx, fanCenter.dy);
       canvas.rotate(i * math.pi / 2 + 0.25);
 
       final blade = Path()
         ..moveTo(0, -w * 0.02)
         ..cubicTo(
-          w * 0.03,
-          -w * 0.15,
-          w * 0.14,
-          -w * 0.14,
-          w * 0.12,
-          -w * 0.03,
+          w * 0.03, -w * 0.15,
+          w * 0.14, -w * 0.14,
+          w * 0.12, -w * 0.03,
         )
         ..cubicTo(
-          w * 0.10,
-          w * 0.02,
-          w * 0.03,
-          w * 0.02,
-          0,
-          0,
+          w * 0.10, w * 0.02,
+          w * 0.03, w * 0.02,
+          0, 0,
         )
         ..close();
 
@@ -1281,11 +1553,7 @@ class _MiniBrandPainter extends CustomPainter {
       canvas.restore();
     }
 
-    canvas.drawCircle(
-      fanCenter,
-      w * 0.032,
-      fanPaint,
-    );
+    canvas.drawCircle(fanCenter, w * 0.032, fanPaint);
 
     final leafRect = Rect.fromLTWH(
       w * 0.56,
@@ -1295,24 +1563,18 @@ class _MiniBrandPainter extends CustomPainter {
     );
 
     canvas.save();
-
     canvas.translate(
       leafRect.center.dx,
       leafRect.center.dy,
     );
-
     canvas.rotate(-0.45);
-
     canvas.translate(
       -leafRect.center.dx,
       -leafRect.center.dy,
     );
 
     final leafPath = Path()
-      ..moveTo(
-        leafRect.left,
-        leafRect.center.dy,
-      )
+      ..moveTo(leafRect.left, leafRect.center.dy)
       ..quadraticBezierTo(
         leafRect.center.dx,
         leafRect.top - h * 0.03,
@@ -1336,14 +1598,12 @@ class _MiniBrandPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(
-    covariant CustomPainter oldDelegate,
-  ) => false;
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
-// ==========================================
+// =====================================================
 // DASHBOARD BACKGROUND
-// ==========================================
+// =====================================================
 
 class _DashboardBackgroundPainter extends CustomPainter {
   @override
@@ -1355,12 +1615,9 @@ class _DashboardBackgroundPainter extends CustomPainter {
       ..moveTo(0, 0)
       ..lineTo(w * 0.52, 0)
       ..cubicTo(
-        w * 0.42,
-        h * 0.12,
-        w * 0.16,
-        h * 0.14,
-        0,
-        h * 0.24,
+        w * 0.42, h * 0.12,
+        w * 0.16, h * 0.14,
+        0, h * 0.24,
       )
       ..close();
 
@@ -1372,12 +1629,9 @@ class _DashboardBackgroundPainter extends CustomPainter {
     final wave1 = Path()
       ..moveTo(0, h * 0.78)
       ..cubicTo(
-        w * 0.30,
-        h * 0.75,
-        w * 0.68,
-        h * 0.82,
-        w,
-        h * 0.77,
+        w * 0.30, h * 0.75,
+        w * 0.68, h * 0.82,
+        w, h * 0.77,
       )
       ..lineTo(w, h)
       ..lineTo(0, h)
@@ -1391,12 +1645,9 @@ class _DashboardBackgroundPainter extends CustomPainter {
     final wave2 = Path()
       ..moveTo(0, h * 0.82)
       ..cubicTo(
-        w * 0.38,
-        h * 0.79,
-        w * 0.72,
-        h * 0.85,
-        w,
-        h * 0.81,
+        w * 0.38, h * 0.79,
+        w * 0.72, h * 0.85,
+        w, h * 0.81,
       )
       ..lineTo(w, h)
       ..lineTo(0, h)
@@ -1409,7 +1660,5 @@ class _DashboardBackgroundPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(
-    covariant CustomPainter oldDelegate,
-  ) => false;
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
