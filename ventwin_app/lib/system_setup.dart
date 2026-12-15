@@ -286,7 +286,9 @@ Future<void> _saveSettings() async {
     Navigator.pushReplacement(
       context,
       MaterialPageRoute(
-        builder: (_) => DashboardShell(email: widget.email,),
+        builder: (_) => DashboardShell(
+  email: emailToSave,
+),
       ),
     );
   } on PostgrestException catch (e) {

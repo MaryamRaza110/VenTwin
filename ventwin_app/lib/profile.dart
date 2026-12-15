@@ -1,8 +1,11 @@
+
 import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
-
-
+import 'account_setup.dart';
+import 'edit_setup.dart';
 
 class ProfileScreen extends StatefulWidget {
   const ProfileScreen({
@@ -12,7 +15,7 @@ class ProfileScreen extends StatefulWidget {
     this.roomNo = '104',
     this.wifiSsid = 'Vodafone-C04259074',
     this.wifiPassword = '••••••••••••',
-    this.mqttIp = '192.168.1.3',
+    this.mqttIp = 'broker.mqtty.com',
   });
 
   final String userName;
@@ -27,15 +30,213 @@ class ProfileScreen extends StatefulWidget {
 }
 
 class _ProfileScreenState extends State<ProfileScreen> {
-  bool _isConnected = true;
-  bool _isMqttOnline = true;
+  final supabase = Supabase.instance.client;
 
-  void _onEditAccountAndWifi() {
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('Opening Account & WiFi setup...'),
+  bool _isConnected = true;
+  bool _isLoading = true;
+
+  String _userName = '';
+  String _email = '';
+  String _userId = '';
+  String _location = 'Not provided';
+
+  int _totalRooms = 0;
+  int _fanTimer = 0;
+
+  double _temperature = 0;
+  double _humidity = 0;
+
+  dynamic _recordId;
+  List<String> _roomNames = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSupabaseData();
+  }
+
+  Future<void> _loadSupabaseData() async {
+    if (mounted) {
+      setState(() => _isLoading = true);
+    }
+
+    try {
+      final currentUser = supabase.auth.currentUser;
+
+      if (currentUser == null) {
+        throw Exception('No logged-in user found. Please sign in again.');
+      }
+
+      final email = currentUser.email ?? widget.userEmail;
+
+      // Load original account and system setup information.
+      final data = await supabase
+          .from('VenTwin System Data')
+          .select()
+          .eq('user_id', currentUser.id)
+          .eq('user_email', email)
+          .order('id', ascending: false)
+          .limit(1)
+          .maybeSingle();
+
+      if (data == null) {
+        throw Exception(
+          'No setup record was found for this account. '
+          'Please complete System Setup first.',
+        );
+      }
+
+      // Load the latest Edit Setup record.
+      final latestEditSetup = await supabase
+          .from('Edit Setup')
+          .select()
+          .eq('user_id', currentUser.id)
+          .order('created_at', ascending: false)
+          .order('id', ascending: false)
+          .limit(1)
+          .maybeSingle();
+
+      // Prefer the latest Edit Setup values.
+      // If no edit record exists, use original System Data.
+      final settings = latestEditSetup ?? data;
+
+      final rawRoomNames = settings['room_names'];
+
+      final roomNames = rawRoomNames is List
+          ? rawRoomNames.map((e) => e.toString()).toList()
+          : <String>[];
+
+      final temperature = double.tryParse(
+            (settings['set_temperature'] ?? 0).toString(),
+          ) ??
+          0;
+
+      final humidity = double.tryParse(
+            (settings['set_humidity'] ?? 0).toString(),
+          ) ??
+          0;
+
+      final fanTimer = int.tryParse(
+            (settings['fan_timer'] ?? 0).toString(),
+          ) ??
+          0;
+
+      final totalRooms = int.tryParse(
+            (settings['number_of_rooms'] ?? 0).toString(),
+          ) ??
+          0;
+
+      if (!mounted) return;
+
+      setState(() {
+        _recordId = data['id'];
+        _userId = currentUser.id;
+        _email = email;
+        _userName = (data['user_name'] ?? widget.userName).toString();
+        _location = (data['location'] ?? 'Not provided').toString();
+
+        _temperature = temperature;
+        _humidity = humidity;
+        _fanTimer = fanTimer;
+        _totalRooms = totalRooms;
+        _roomNames = roomNames;
+
+        _isLoading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+
+      setState(() => _isLoading = false);
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Unable to load profile: $e'),
+          duration: const Duration(seconds: 6),
+        ),
+      );
+    }
+  }
+
+  Future<void> _openEditSetup() async {
+    if (_recordId == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Your setup record could not be found.'),
+        ),
+      );
+      return;
+    }
+
+    final result = await Navigator.of(context).push<bool>(
+      MaterialPageRoute<bool>(
+        builder: (routeContext) {
+          return EditSetupScreen(
+            key: UniqueKey(),
+            recordId: _recordId,
+            temperature: _temperature,
+            humidity: _humidity,
+            fanTimer: _fanTimer,
+            totalRooms: _totalRooms,
+            roomNames: List<String>.from(_roomNames),
+          );
+        },
       ),
     );
+
+    if (result == true && mounted) {
+      await _loadSupabaseData();
+
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Your setup has been updated successfully.'),
+          backgroundColor: Color(0xFF158A3E),
+        ),
+      );
+    }
+  }
+
+  Future<void> _logout() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Logout'),
+        content: const Text('Are you sure you want to logout?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Logout'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true) return;
+
+    try {
+      await supabase.auth.signOut();
+
+      if (!mounted) return;
+
+      Navigator.pushAndRemoveUntil(
+        context,
+        MaterialPageRoute(
+          builder: (_) => const AccountSetupScreen(),
+        ),
+        (route) => false,
+      );
+    } catch (e) {
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Logout failed: $e')),
+      );
+    }
   }
 
   Future<void> _onResetSetup() async {
@@ -68,6 +269,78 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }
   }
 
+  Widget _sectionCard({
+    required String title,
+    required IconData icon,
+    required List<Widget> children,
+  }) {
+    const navyColor = Color(0xFF0E3460);
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(18, 18, 18, 10),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.96),
+        borderRadius: BorderRadius.circular(24),
+        boxShadow: [
+          BoxShadow(
+            color: const Color(0xFF1A3B6E).withValues(alpha: 0.06),
+            blurRadius: 18,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(icon, color: navyColor, size: 24),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w700,
+                    color: navyColor,
+                    letterSpacing: -0.2,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          ...children,
+        ],
+      ),
+    );
+  }
+
+  Widget _detail(
+    IconData icon,
+    String label,
+    String value,
+  ) {
+    return Column(
+      children: [
+        _DetailRow(
+          icon: icon,
+          label: label,
+          trailing: Text(
+            value,
+            textAlign: TextAlign.right,
+            style: const TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w500,
+              color: Color(0xFF0E3460),
+            ),
+          ),
+        ),
+        const Divider(height: 1, color: Color(0xFFEDF1F7)),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     const navyColor = Color(0xFF0E3460);
@@ -75,6 +348,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
     const greenDot = Color(0xFF158A3E);
     const greenBadgeBg = Color(0xFFDFF3E3);
     const blueAccent = Color(0xFF2864CC);
+
+    if (_isLoading) {
+      return const Scaffold(
+        backgroundColor: Color(0xFFF6F9FE),
+        body: Center(
+          child: CircularProgressIndicator(
+            color: Color(0xFF2858B8),
+          ),
+        ),
+      );
+    }
 
     return Scaffold(
       backgroundColor: const Color(0xFFF6F9FE),
@@ -88,16 +372,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
           SafeArea(
             bottom: false,
             child: SingleChildScrollView(
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 24),
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 30),
               child: Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 440),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      // Top Header
                       Row(
-                        crossAxisAlignment: CrossAxisAlignment.center,
                         children: [
                           const _MiniBrandMark(size: 62),
                           const SizedBox(width: 10),
@@ -122,7 +404,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
                                     fontSize: 14,
-                                    fontWeight: FontWeight.w400,
                                     color: mutedText,
                                   ),
                                 ),
@@ -132,7 +413,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           const SizedBox(width: 8),
                           GestureDetector(
                             onTap: () {
-                              setState(() => _isConnected = !_isConnected);
+                              setState(() {
+                                _isConnected = !_isConnected;
+                              });
                             },
                             child: Container(
                               padding: const EdgeInsets.symmetric(
@@ -190,7 +473,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           borderRadius: BorderRadius.circular(24),
                           boxShadow: [
                             BoxShadow(
-                              color: const Color(0xFF1A3B6E).withValues(alpha: 0.06),
+                              color: const Color(0xFF1A3B6E)
+                                  .withValues(alpha: 0.06),
                               blurRadius: 18,
                               offset: const Offset(0, 6),
                             ),
@@ -213,7 +497,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                             ),
                             const SizedBox(height: 12),
                             Text(
-                              widget.userName,
+                              _userName,
                               textAlign: TextAlign.center,
                               style: const TextStyle(
                                 fontSize: 27,
@@ -224,11 +508,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              widget.userEmail,
+                              _email,
                               textAlign: TextAlign.center,
                               style: const TextStyle(
                                 fontSize: 17,
-                                fontWeight: FontWeight.w400,
                                 color: mutedText,
                               ),
                             ),
@@ -243,7 +526,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                 borderRadius: BorderRadius.circular(12),
                               ),
                               child: Text(
-                                'Room No. ${widget.roomNo}',
+                                'Total Rooms: $_totalRooms',
                                 style: const TextStyle(
                                   fontSize: 16,
                                   fontWeight: FontWeight.w500,
@@ -256,124 +539,49 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       ),
                       const SizedBox(height: 16),
 
-                      // Device & Network Details Card
-                      Container(
-                        padding: const EdgeInsets.fromLTRB(18, 18, 18, 10),
-                        decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: 0.96),
-                          borderRadius: BorderRadius.circular(24),
-                          boxShadow: [
-                            BoxShadow(
-                              color: const Color(0xFF1A3B6E).withValues(alpha: 0.06),
-                              blurRadius: 18,
-                              offset: const Offset(0, 6),
-                            ),
-                          ],
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: const [
-                                Icon(
-                                  Icons.settings,
-                                  color: navyColor,
-                                  size: 24,
-                                ),
-                                SizedBox(width: 10),
-                                Text(
-                                  'Device & Network Details',
-                                  style: TextStyle(
-                                    fontSize: 20,
-                                    fontWeight: FontWeight.w700,
-                                    color: navyColor,
-                                    letterSpacing: -0.2,
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 12),
-                            _DetailRow(
-                              icon: Icons.home,
-                              label: 'Room No.',
-                              trailing: Text(
-                                'Room ${widget.roomNo}',
-                                style: const TextStyle(
-                                  fontSize: 16.5,
-                                  fontWeight: FontWeight.w500,
-                                  color: navyColor,
-                                ),
-                              ),
-                            ),
-                            const Divider(height: 1, color: Color(0xFFEDF1F7)),
-                            _DetailRow(
-                              icon: Icons.wifi,
-                              label: 'WiFi SSID',
-                              trailing: Text(
-                                widget.wifiSsid,
-                                style: const TextStyle(
-                                  fontSize: 16.5,
-                                  fontWeight: FontWeight.w500,
-                                  color: navyColor,
-                                ),
-                              ),
-                            ),
-                            const Divider(height: 1, color: Color(0xFFEDF1F7)),
-                            _DetailRow(
-                              icon: Icons.lock,
-                              label: 'WiFi Password',
-                              trailing: Text(
-                                widget.wifiPassword,
-                                style: const TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w700,
-                                  color: navyColor,
-                                  letterSpacing: 1.2,
-                                ),
-                              ),
-                            ),
-                            const Divider(height: 1, color: Color(0xFFEDF1F7)),
-                            _DetailRow(
-                              icon: Icons.router,
-                              label: 'MQTT Status',
-                              onTap: () {
-                                setState(() => _isMqttOnline = !_isMqttOnline);
-                              },
-                              trailing: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Container(
-                                    width: 10,
-                                    height: 10,
-                                    decoration: BoxDecoration(
-                                      color: _isMqttOnline
-                                          ? greenDot
-                                          : const Color(0xFFDC2626),
-                                      shape: BoxShape.circle,
-                                    ),
-                                  ),
-                                  const SizedBox(width: 7),
-                                  Text(
-                                    _isMqttOnline
-                                        ? 'Online · ${widget.mqttIp}'
-                                        : 'Offline · ${widget.mqttIp}',
-                                    style: TextStyle(
-                                      fontSize: 16,
-                                      fontWeight: FontWeight.w500,
-                                      color: _isMqttOnline
-                                          ? const Color(0xFF158A3E)
-                                          : const Color(0xFFDC2626),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
+                      _sectionCard(
+                        title: 'Account Details',
+                        icon: Icons.person_outline,
+                        children: [
+                          _detail(Icons.badge_outlined, 'User ID', _userId),
+                          _detail(
+                            Icons.location_on_outlined,
+                            'Location',
+                            _location,
+                          ),
+                          _detail(
+                            Icons.meeting_room_outlined,
+                            'Total Rooms',
+                            '$_totalRooms',
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+
+                      _sectionCard(
+                        title: 'Ventilation Settings',
+                        icon: Icons.tune,
+                        children: [
+                          _detail(
+                            Icons.thermostat,
+                            'Set Temperature',
+                            '${_temperature.toStringAsFixed(1)} °C',
+                          ),
+                          _detail(
+                            Icons.water_drop_outlined,
+                            'Set Humidity',
+                            '${_humidity.toStringAsFixed(1)} %',
+                          ),
+                          _detail(
+                            Icons.timer_outlined,
+                            'Fan Timer',
+                            '$_fanTimer minutes',
+                          ),
+                        ],
                       ),
                       const SizedBox(height: 18),
 
-                      // Primary Gradient CTA: Edit Account & WiFi ->
+                      // Edit Setup Button
                       SizedBox(
                         width: double.infinity,
                         height: 54,
@@ -398,7 +606,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                             ],
                           ),
                           child: ElevatedButton(
-                            onPressed: _onEditAccountAndWifi,
+                            onPressed: _openEditSetup,
                             style: ElevatedButton.styleFrom(
                               backgroundColor: Colors.transparent,
                               shadowColor: Colors.transparent,
@@ -411,7 +619,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
                               mainAxisAlignment: MainAxisAlignment.center,
                               children: const [
                                 Text(
-                                  'Edit Account & WiFi',
+                                  'Edit Setup',
                                   style: TextStyle(
                                     fontSize: 19,
                                     fontWeight: FontWeight.w600,
@@ -427,7 +635,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       ),
                       const SizedBox(height: 12),
 
-                      // Secondary Outlined Button: Reset Setup
                       SizedBox(
                         width: double.infinity,
                         height: 50,
@@ -462,14 +669,48 @@ class _ProfileScreenState extends State<ProfileScreen> {
                           ),
                         ),
                       ),
+                      const SizedBox(height: 12),
+
+                      // Logout Button
+                      SizedBox(
+                        width: double.infinity,
+                        height: 50,
+                        child: OutlinedButton(
+                          onPressed: _logout,
+                          style: OutlinedButton.styleFrom(
+                            backgroundColor:
+                                Colors.white.withValues(alpha: 0.92),
+                            foregroundColor: const Color(0xFFB42318),
+                            side: const BorderSide(
+                              color: Color(0xFFF2C7C4),
+                              width: 1.3,
+                            ),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(16),
+                            ),
+                          ),
+                          child: const Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(Icons.logout, size: 21),
+                              SizedBox(width: 8),
+                              Text(
+                                'Logout',
+                                style: TextStyle(
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ],
                   ),
                 ),
               ),
             ),
           ),
-
-          
         ],
       ),
     );
@@ -503,12 +744,14 @@ class _DetailRow extends StatelessWidget {
           children: [
             Icon(icon, size: 22, color: navyColor),
             const SizedBox(width: 12),
-            Text(
-              label,
-              style: const TextStyle(
-                fontSize: 16.5,
-                fontWeight: FontWeight.w400,
-                color: mutedText,
+            Flexible(
+              child: Text(
+                label,
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w400,
+                  color: mutedText,
+                ),
               ),
             ),
             const SizedBox(width: 10),
@@ -528,7 +771,6 @@ class _DetailRow extends StatelessWidget {
     );
   }
 }
-
 
 class _MiniBrandMark extends StatelessWidget {
   const _MiniBrandMark({this.size = 62});
@@ -551,10 +793,11 @@ class _MiniBrandPainter extends CustomPainter {
     const navy = Color(0xFF0E3460);
     const blue = Color(0xFF2D6CE2);
     const green = Color(0xFF6BB13E);
+
     final w = size.width;
     final h = size.height;
-
     final wifiCenter = Offset(w * 0.72, h * 0.32);
+
     final wifiPaint = Paint()
       ..color = blue
       ..style = PaintingStyle.stroke
@@ -594,30 +837,66 @@ class _MiniBrandPainter extends CustomPainter {
 
     final fanCenter = Offset(w * 0.48, h * 0.54);
     final fanPaint = Paint()..color = navy;
+
     for (int i = 0; i < 4; i++) {
       canvas.save();
       canvas.translate(fanCenter.dx, fanCenter.dy);
       canvas.rotate(i * math.pi / 2 + 0.25);
+
       final blade = Path()
         ..moveTo(0, -w * 0.02)
-        ..cubicTo(w * 0.03, -w * 0.15, w * 0.14, -w * 0.14, w * 0.12, -w * 0.03)
-        ..cubicTo(w * 0.10, w * 0.02, w * 0.03, w * 0.02, 0, 0)
+        ..cubicTo(
+          w * 0.03,
+          -w * 0.15,
+          w * 0.14,
+          -w * 0.14,
+          w * 0.12,
+          -w * 0.03,
+        )
+        ..cubicTo(
+          w * 0.10,
+          w * 0.02,
+          w * 0.03,
+          w * 0.02,
+          0,
+          0,
+        )
         ..close();
+
       canvas.drawPath(blade, fanPaint);
       canvas.restore();
     }
+
     canvas.drawCircle(fanCenter, w * 0.032, fanPaint);
 
-    final leafRect = Rect.fromLTWH(w * 0.56, h * 0.62, w * 0.30, h * 0.26);
+    final leafRect = Rect.fromLTWH(
+      w * 0.56,
+      h * 0.62,
+      w * 0.30,
+      h * 0.26,
+    );
+
     canvas.save();
     canvas.translate(leafRect.center.dx, leafRect.center.dy);
     canvas.rotate(-0.45);
     canvas.translate(-leafRect.center.dx, -leafRect.center.dy);
+
     final leafPath = Path()
       ..moveTo(leafRect.left, leafRect.center.dy)
-      ..quadraticBezierTo(leafRect.center.dx, leafRect.top - h * 0.03, leafRect.right, leafRect.center.dy)
-      ..quadraticBezierTo(leafRect.center.dx, leafRect.bottom + h * 0.03, leafRect.left, leafRect.center.dy)
+      ..quadraticBezierTo(
+        leafRect.center.dx,
+        leafRect.top - h * 0.03,
+        leafRect.right,
+        leafRect.center.dy,
+      )
+      ..quadraticBezierTo(
+        leafRect.center.dx,
+        leafRect.bottom + h * 0.03,
+        leafRect.left,
+        leafRect.center.dy,
+      )
       ..close();
+
     canvas.drawPath(leafPath, Paint()..color = green);
     canvas.restore();
   }
@@ -637,15 +916,30 @@ class _ProfileBackgroundPainter extends CustomPainter {
       ..lineTo(w * 0.52, 0)
       ..cubicTo(w * 0.42, h * 0.12, w * 0.16, h * 0.14, 0, h * 0.24)
       ..close();
-    canvas.drawPath(topArc, Paint()..color = const Color(0xFFE7EFFC));
+
+    canvas.drawPath(
+      topArc,
+      Paint()..color = const Color(0xFFE7EFFC),
+    );
 
     final bottomWave = Path()
       ..moveTo(0, h * 0.86)
-      ..cubicTo(w * 0.34, h * 0.83, w * 0.68, h * 0.89, w, h * 0.85)
+      ..cubicTo(
+        w * 0.34,
+        h * 0.83,
+        w * 0.68,
+        h * 0.89,
+        w,
+        h * 0.85,
+      )
       ..lineTo(w, h)
       ..lineTo(0, h)
       ..close();
-    canvas.drawPath(bottomWave, Paint()..color = const Color(0xFFDCEAFB));
+
+    canvas.drawPath(
+      bottomWave,
+      Paint()..color = const Color(0xFFDCEAFB),
+    );
   }
 
   @override

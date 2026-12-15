@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import 'home.dart';
 import 'stats.dart';
+import 'rooms.dart';
 import 'profile.dart';
 import 'navigation.dart';
 import 'mqtt_service.dart';
@@ -16,7 +17,8 @@ class DashboardShell extends StatefulWidget {
   });
 
   @override
-  State<DashboardShell> createState() => _DashboardShellState();
+  State<DashboardShell> createState() =>
+      _DashboardShellState();
 }
 
 class _DashboardShellState extends State<DashboardShell> {
@@ -34,17 +36,27 @@ class _DashboardShellState extends State<DashboardShell> {
     _mqtt = MqttService();
 
     _screens = [
+      // INDEX 0: HOME
       VenTwinDashboardScreen(
         mqtt: _mqtt,
         email: widget.email,
       ),
+
+      // INDEX 1: WEATHER ICON (EXISTING STATS SCREEN)
       StatsScreen(),
+
+      // INDEX 2: ROOMS
+      const RoomsScreen(),
+
+      // INDEX 3: PROFILE
       const ProfileScreen(),
     ];
   }
 
   void _onItemSelected(int index) {
-    if (index < 0 || index >= _screens.length) return;
+    if (index < 0 || index >= _screens.length) {
+      return;
+    }
 
     setState(() {
       _selectedIndex = index;
@@ -53,7 +65,8 @@ class _DashboardShellState extends State<DashboardShell> {
 
   @override
   void dispose() {
-    // Close the shared MQTT connection when the dashboard is removed.
+    // Close the shared MQTT connection
+    // when the dashboard is removed.
     _mqtt.dispose();
 
     super.dispose();

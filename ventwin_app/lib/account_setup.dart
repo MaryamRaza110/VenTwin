@@ -1,6 +1,9 @@
+
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+
 import 'system_setup.dart';
+import 'dashboard_shell.dart';
 
 const Color venTwinNavy = Color(0xFF0E3460);
 const Color venTwinBlue = Color(0xFF3477E8);
@@ -10,66 +13,119 @@ class AccountSetupScreen extends StatefulWidget {
   const AccountSetupScreen({super.key});
 
   @override
-  State<AccountSetupScreen> createState() => _AccountSetupScreenState();
+  State<AccountSetupScreen> createState() =>
+      _AccountSetupScreenState();
 }
 
 class _AccountSetupScreenState extends State<AccountSetupScreen> {
   final _formKey = GlobalKey<FormState>();
+
   final _usernameController = TextEditingController();
   final _emailController = TextEditingController();
+  final _passwordController = TextEditingController();
 
   bool _isBusy = false;
+  bool _obscurePassword = true;
 
   @override
   void dispose() {
     _usernameController.dispose();
     _emailController.dispose();
+    _passwordController.dispose();
     super.dispose();
   }
 
-  // SEND OTP FOR SIGN UP OR SIGN IN
-  Future<void> _sendOtp({required bool signUp}) async {
+  // SIGN UP
+  Future<void> _signUp() async {
     if (!(_formKey.currentState?.validate() ?? false)) {
       return;
     }
 
+    FocusScope.of(context).unfocus();
+
     setState(() => _isBusy = true);
 
-    try {
-      final email = _emailController.text.trim();
-      final username = _usernameController.text.trim();
+    final username = _usernameController.text.trim();
+    final email =
+        _emailController.text.trim().toLowerCase();
+    final password = _passwordController.text;
 
-     
+    try {
+      final supabase = Supabase.instance.client;
+
+      // CREATE USER IN SUPABASE AUTHENTICATION
+      final authResponse = await supabase.auth.signUp(
+        email: email,
+        password: password,
+        data: {
+          'username': username,
+        },
+      );
+
+      final user = authResponse.user;
+
+      if (user == null) {
+        throw Exception(
+          'Supabase could not create your account.',
+        );
+      }
+
+      // EMAIL CONFIRMATION CHECK
+      if (authResponse.session == null) {
+        if (!mounted) return;
+
+        _showMessage(
+          'Your account has been created. Please confirm '
+          'your email address before continuing.',
+        );
+
+        return;
+      }
 
       if (!mounted) return;
 
-      // SAVE USERNAME IN SUPABASE
-      await Supabase.instance.client.auth.updateUser(
-        UserAttributes(
-          data: {
-            'username': username,
-          },
-        ),
-      );
+      // CHECK WHETHER SYSTEM SETUP ALREADY EXISTS
+      final setupData = await supabase
+          .from('VenTwin System Data')
+          .select('user_id')
+          .eq('user_id', user.id)
+          .limit(1)
+          .maybeSingle();
 
       if (!mounted) return;
 
       _showMessage(
-        signUp
-            ? 'Account created successfully!'
-            : 'Login successful!',
+        'Account created successfully!',
       );
 
-      // OPEN SYSTEM SETUP SCREEN
-      Navigator.pushReplacement(
-        context,
-        MaterialPageRoute(
-          builder: (_) => SystemSetupScreen(
-            username: username,
-            email: email,
+      final userEmail = user.email ?? email;
+
+      if (setupData != null) {
+        // EXISTING SETUP: OPEN DASHBOARD
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(
+            builder: (_) => DashboardShell(
+              email: userEmail,
+            ),
           ),
-        ),
-      );
+        );
+      } else {
+        // NEW ACCOUNT: OPEN SYSTEM SETUP
+        final savedUsername =
+            user.userMetadata?['username']?.toString() ??
+                username;
+
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(
+            builder: (_) => SystemSetupScreen(
+              username: savedUsername,
+              email: userEmail,
+            ),
+          ),
+        );
+      }
     } on AuthException catch (e) {
       if (!mounted) return;
 
@@ -81,47 +137,7 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
       if (!mounted) return;
 
       _showMessage(
-        'Authentication failed: $e',
-        isError: true,
-      );
-    } finally {
-      if (mounted) {
-        setState(() => _isBusy = false);
-      }
-    }
-  }
-
-  // FORGOT PASSWORD
-  Future<void> _forgotPassword() async {
-    final email = _emailController.text.trim();
-
-    if (email.isEmpty || !email.contains('@')) {
-      _showMessage(
-        'Enter your email address first.',
-        isError: true,
-      );
-      return;
-    }
-
-    setState(() => _isBusy = true);
-
-    try {
-      await Supabase.instance.client.auth.resetPasswordForEmail(
-        email,
-      );
-
-      if (!mounted) return;
-
-      _showMessage('Password reset email sent.');
-    } on AuthException catch (e) {
-      if (!mounted) return;
-
-      _showMessage(e.message, isError: true);
-    } catch (e) {
-      if (!mounted) return;
-
-      _showMessage(
-        'Could not send reset email: $e',
+        'Account creation failed: $e',
         isError: true,
       );
     } finally {
@@ -135,10 +151,13 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
     String message, {
     bool isError = false,
   }) {
+    if (!mounted) return;
+
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
-        backgroundColor: isError ? Colors.red : Colors.green,
+        backgroundColor:
+            isError ? Colors.red : Colors.green,
       ),
     );
   }
@@ -171,10 +190,12 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                         padding: const EdgeInsets.all(24),
                         decoration: BoxDecoration(
                           color: Colors.white.withOpacity(.97),
-                          borderRadius: BorderRadius.circular(28),
+                          borderRadius:
+                              BorderRadius.circular(28),
                           boxShadow: [
                             BoxShadow(
-                              color: venTwinNavy.withOpacity(.08),
+                              color:
+                                  venTwinNavy.withOpacity(.08),
                               blurRadius: 24,
                               offset: const Offset(0, 10),
                             ),
@@ -194,33 +215,39 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                                   SizedBox(width: 12),
                                   Expanded(
                                     child: Text(
-                                      'Login to Your Account',
+                                      'Create Your Account',
                                       style: TextStyle(
                                         fontSize: 24,
-                                        fontWeight: FontWeight.w700,
+                                        fontWeight:
+                                            FontWeight.w700,
                                         color: venTwinNavy,
                                       ),
                                     ),
                                   ),
                                 ],
                               ),
+
                               const SizedBox(height: 10),
+
                               const Align(
-                                alignment: Alignment.centerLeft,
+                                alignment:
+                                    Alignment.centerLeft,
                                 child: Text(
-                                  'Please enter your credentials to continue',
+                                  'Enter your details to get started with VenTwin',
                                   style: TextStyle(
                                     color: venTwinMuted,
                                     fontSize: 15,
                                   ),
                                 ),
                               ),
+
                               const SizedBox(height: 24),
 
                               // USERNAME
                               _AccountField(
-                                controller: _usernameController,
-                                hint: 'User ID or Username',
+                                controller:
+                                    _usernameController,
+                                hint: 'Username',
                                 icon: Icons.person,
                                 validator: (value) {
                                   if (value == null ||
@@ -230,17 +257,20 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                                   return null;
                                 },
                               ),
+
                               const SizedBox(height: 14),
 
                               // EMAIL
                               _AccountField(
-                                controller: _emailController,
+                                controller:
+                                    _emailController,
                                 hint: 'Email Address',
                                 icon: Icons.email,
                                 keyboardType:
                                     TextInputType.emailAddress,
                                 validator: (value) {
-                                  final v = value?.trim() ?? '';
+                                  final v =
+                                      value?.trim() ?? '';
 
                                   if (v.isEmpty ||
                                       !v.contains('@') ||
@@ -251,19 +281,89 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                                   return null;
                                 },
                               ),
+
+                              const SizedBox(height: 14),
+
+                              // PASSWORD
+                              TextFormField(
+                                controller:
+                                    _passwordController,
+                                obscureText: _obscurePassword,
+                                validator: (value) {
+                                  if (value == null ||
+                                      value.isEmpty) {
+                                    return 'Enter your password';
+                                  }
+
+                                  if (value.length < 6) {
+                                    return 'Password must be at least 6 characters';
+                                  }
+
+                                  return null;
+                                },
+                                decoration: InputDecoration(
+                                  hintText: 'Password',
+                                  prefixIcon: const Icon(
+                                    Icons.lock,
+                                    color: venTwinNavy,
+                                  ),
+                                  suffixIcon: IconButton(
+                                    onPressed: () {
+                                      setState(() {
+                                        _obscurePassword =
+                                            !_obscurePassword;
+                                      });
+                                    },
+                                    icon: Icon(
+                                      _obscurePassword
+                                          ? Icons.visibility_off
+                                          : Icons.visibility,
+                                      color: venTwinMuted,
+                                    ),
+                                  ),
+                                  filled: true,
+                                  fillColor:
+                                      const Color(0xFFFCFDFF),
+                                  contentPadding:
+                                      const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 18,
+                                  ),
+                                  border: OutlineInputBorder(
+                                    borderRadius:
+                                        BorderRadius.circular(16),
+                                    borderSide:
+                                        const BorderSide(
+                                      color: Color(0xFFDCE1EA),
+                                    ),
+                                  ),
+                                  enabledBorder:
+                                      OutlineInputBorder(
+                                    borderRadius:
+                                        BorderRadius.circular(16),
+                                    borderSide:
+                                        const BorderSide(
+                                      color: Color(0xFFDCE1EA),
+                                    ),
+                                  ),
+                                ),
+                              ),
+
                               const SizedBox(height: 22),
 
-                              // SIGN IN
+                              // MAIN SIGN UP BUTTON
                               SizedBox(
                                 width: double.infinity,
                                 height: 56,
                                 child: FilledButton(
                                   onPressed: _isBusy
                                       ? null
-                                      : () => _sendOtp(signUp: false),
+                                      : _signUp,
                                   style: FilledButton.styleFrom(
-                                    backgroundColor: venTwinBlue,
-                                    shape: RoundedRectangleBorder(
+                                    backgroundColor:
+                                        venTwinBlue,
+                                    shape:
+                                        RoundedRectangleBorder(
                                       borderRadius:
                                           BorderRadius.circular(18),
                                     ),
@@ -280,27 +380,34 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                                         )
                                       : const Row(
                                           mainAxisAlignment:
-                                              MainAxisAlignment.center,
+                                              MainAxisAlignment
+                                                  .center,
                                           children: [
                                             Text(
-                                              'Sign in',
+                                              'Sign Up',
                                               style: TextStyle(
                                                 fontSize: 19,
                                               ),
                                             ),
                                             SizedBox(width: 10),
-                                            Icon(Icons.arrow_forward),
+                                            Icon(
+                                              Icons.arrow_forward,
+                                            ),
                                           ],
                                         ),
                                 ),
                               ),
+
                               const SizedBox(height: 22),
 
                               const Row(
                                 children: [
-                                  Expanded(child: Divider()),
+                                  Expanded(
+                                    child: Divider(),
+                                  ),
                                   Padding(
-                                    padding: EdgeInsets.symmetric(
+                                    padding:
+                                        EdgeInsets.symmetric(
                                       horizontal: 14,
                                     ),
                                     child: Text(
@@ -310,9 +417,12 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                                       ),
                                     ),
                                   ),
-                                  Expanded(child: Divider()),
+                                  Expanded(
+                                    child: Divider(),
+                                  ),
                                 ],
                               ),
+
                               const SizedBox(height: 18),
 
                               // GOOGLE SIGN IN
@@ -332,46 +442,24 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                                 ),
                                 label: const Text(
                                   'Sign in with Google',
-                                  style: TextStyle(fontSize: 17),
+                                  style: TextStyle(
+                                    fontSize: 17,
+                                  ),
                                 ),
                                 style: OutlinedButton.styleFrom(
                                   minimumSize:
                                       const Size.fromHeight(54),
-                                  foregroundColor: Colors.black87,
+                                  foregroundColor:
+                                      Colors.black87,
                                   side: const BorderSide(
                                     color: Color(0xFFD6D9E1),
                                   ),
-                                  shape: RoundedRectangleBorder(
+                                  shape:
+                                      RoundedRectangleBorder(
                                     borderRadius:
                                         BorderRadius.circular(30),
                                   ),
                                 ),
-                              ),
-                              const SizedBox(height: 24),
-
-                              // SIGN UP
-                              Wrap(
-                                alignment: WrapAlignment.center,
-                                crossAxisAlignment:
-                                    WrapCrossAlignment.center,
-                                children: [
-                                  const Text(
-                                    "Don't have an account? ",
-                                  ),
-                                  TextButton(
-                                    onPressed: _isBusy
-                                        ? null
-                                        : () => _sendOtp(signUp: true),
-                                    child: const Text('Sign Up'),
-                                  ),
-                                ],
-                              ),
-
-                              // FORGOT PASSWORD
-                              TextButton(
-                                onPressed:
-                                    _isBusy ? null : _forgotPassword,
-                                child: const Text('Forgot Password?'),
                               ),
                             ],
                           ),
@@ -412,7 +500,10 @@ class _AccountField extends StatelessWidget {
       validator: validator,
       decoration: InputDecoration(
         hintText: hint,
-        prefixIcon: Icon(icon, color: venTwinNavy),
+        prefixIcon: Icon(
+          icon,
+          color: venTwinNavy,
+        ),
         filled: true,
         fillColor: const Color(0xFFFCFDFF),
         contentPadding: const EdgeInsets.symmetric(
@@ -526,5 +617,8 @@ class _BlueWavesPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+  bool shouldRepaint(
+    covariant CustomPainter oldDelegate,
+  ) =>
+      false;
 }
