@@ -28,6 +28,33 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
   bool _obscurePassword = true;
 
   @override
+  void initState() {
+    super.initState();
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _checkExistingSession();
+    });
+  }
+
+  // CHECK EXISTING LOGIN SESSION
+  void _checkExistingSession() {
+    final supabase = Supabase.instance.client;
+    final user = supabase.auth.currentUser;
+
+    if (user != null && mounted) {
+      Navigator.of(context, rootNavigator: true)
+          .pushAndRemoveUntil(
+        MaterialPageRoute(
+          builder: (_) => DashboardShell(
+            email: user.email ?? '',
+          ),
+        ),
+        (route) => false,
+      );
+    }
+  }
+
+  @override
   void dispose() {
     _usernameController.dispose();
     _emailController.dispose();
@@ -46,14 +73,13 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
     setState(() => _isBusy = true);
 
     final username = _usernameController.text.trim();
-    final email =
-        _emailController.text.trim().toLowerCase();
+    final email = _emailController.text.trim().toLowerCase();
     final password = _passwordController.text;
 
     try {
       final supabase = Supabase.instance.client;
 
-      // CREATE USER IN SUPABASE AUTHENTICATION
+      // Create a new account.
       final authResponse = await supabase.auth.signUp(
         email: email,
         password: password,
@@ -70,69 +96,33 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
         );
       }
 
-      // EMAIL CONFIRMATION CHECK
-      if (authResponse.session == null) {
-        if (!mounted) return;
+      // Check the active session.
+      var session = authResponse.session;
+      session ??= supabase.auth.currentSession;
 
-        _showMessage(
-          'Your account has been created. Please confirm '
-          'your email address before continuing.',
+      if (session == null) {
+        throw Exception(
+          'Account created, but no active session was found. '
+          'Please check Supabase Authentication settings.',
         );
-
-        return;
       }
 
       if (!mounted) return;
 
-      // CHECK WHETHER SYSTEM SETUP ALREADY EXISTS
-      final setupData = await supabase
-          .from('VenTwin System Data')
-          .select('user_id')
-          .eq('user_id', user.id)
-          .limit(1)
-          .maybeSingle();
-
-      if (!mounted) return;
-
-      _showMessage(
-        'Account created successfully!',
+      // Open System Setup for a new user.
+      Navigator.of(context, rootNavigator: true)
+          .pushAndRemoveUntil(
+        MaterialPageRoute(
+          builder: (_) => SystemSetupScreen(
+            username: username,
+            email: user.email ?? email,
+          ),
+        ),
+        (route) => false,
       );
-
-      final userEmail = user.email ?? email;
-
-      if (setupData != null) {
-        // EXISTING SETUP: OPEN DASHBOARD
-        Navigator.pushReplacement(
-          context,
-          MaterialPageRoute(
-            builder: (_) => DashboardShell(
-              email: userEmail,
-            ),
-          ),
-        );
-      } else {
-        // NEW ACCOUNT: OPEN SYSTEM SETUP
-        final savedUsername =
-            user.userMetadata?['username']?.toString() ??
-                username;
-
-        Navigator.pushReplacement(
-          context,
-          MaterialPageRoute(
-            builder: (_) => SystemSetupScreen(
-              username: savedUsername,
-              email: userEmail,
-            ),
-          ),
-        );
-      }
     } on AuthException catch (e) {
       if (!mounted) return;
-
-      _showMessage(
-        e.message,
-        isError: true,
-      );
+      _showMessage(e.message, isError: true);
     } catch (e) {
       if (!mounted) return;
 
@@ -147,6 +137,7 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
     }
   }
 
+  // SHOW MESSAGE
   void _showMessage(
     String message, {
     bool isError = false,
@@ -226,12 +217,9 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                                   ),
                                 ],
                               ),
-
                               const SizedBox(height: 10),
-
                               const Align(
-                                alignment:
-                                    Alignment.centerLeft,
+                                alignment: Alignment.centerLeft,
                                 child: Text(
                                   'Enter your details to get started with VenTwin',
                                   style: TextStyle(
@@ -240,13 +228,11 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                                   ),
                                 ),
                               ),
-
                               const SizedBox(height: 24),
 
                               // USERNAME
                               _AccountField(
-                                controller:
-                                    _usernameController,
+                                controller: _usernameController,
                                 hint: 'Username',
                                 icon: Icons.person,
                                 validator: (value) {
@@ -257,13 +243,11 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                                   return null;
                                 },
                               ),
-
                               const SizedBox(height: 14),
 
                               // EMAIL
                               _AccountField(
-                                controller:
-                                    _emailController,
+                                controller: _emailController,
                                 hint: 'Email Address',
                                 icon: Icons.email,
                                 keyboardType:
@@ -277,17 +261,14 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                                       !v.contains('.')) {
                                     return 'Enter a valid email address';
                                   }
-
                                   return null;
                                 },
                               ),
-
                               const SizedBox(height: 14),
 
                               // PASSWORD
                               TextFormField(
-                                controller:
-                                    _passwordController,
+                                controller: _passwordController,
                                 obscureText: _obscurePassword,
                                 validator: (value) {
                                   if (value == null ||
@@ -298,7 +279,6 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                                   if (value.length < 6) {
                                     return 'Password must be at least 6 characters';
                                   }
-
                                   return null;
                                 },
                                 decoration: InputDecoration(
@@ -332,8 +312,7 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                                   border: OutlineInputBorder(
                                     borderRadius:
                                         BorderRadius.circular(16),
-                                    borderSide:
-                                        const BorderSide(
+                                    borderSide: const BorderSide(
                                       color: Color(0xFFDCE1EA),
                                     ),
                                   ),
@@ -341,29 +320,24 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                                       OutlineInputBorder(
                                     borderRadius:
                                         BorderRadius.circular(16),
-                                    borderSide:
-                                        const BorderSide(
+                                    borderSide: const BorderSide(
                                       color: Color(0xFFDCE1EA),
                                     ),
                                   ),
                                 ),
                               ),
-
                               const SizedBox(height: 22),
 
-                              // MAIN SIGN UP BUTTON
+                              // SIGN UP BUTTON
                               SizedBox(
                                 width: double.infinity,
                                 height: 56,
                                 child: FilledButton(
-                                  onPressed: _isBusy
-                                      ? null
-                                      : _signUp,
+                                  onPressed:
+                                      _isBusy ? null : _signUp,
                                   style: FilledButton.styleFrom(
-                                    backgroundColor:
-                                        venTwinBlue,
-                                    shape:
-                                        RoundedRectangleBorder(
+                                    backgroundColor: venTwinBlue,
+                                    shape: RoundedRectangleBorder(
                                       borderRadius:
                                           BorderRadius.circular(18),
                                     ),
@@ -380,8 +354,7 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                                         )
                                       : const Row(
                                           mainAxisAlignment:
-                                              MainAxisAlignment
-                                                  .center,
+                                              MainAxisAlignment.center,
                                           children: [
                                             Text(
                                               'Sign Up',
@@ -397,14 +370,11 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                                         ),
                                 ),
                               ),
-
                               const SizedBox(height: 22),
 
                               const Row(
                                 children: [
-                                  Expanded(
-                                    child: Divider(),
-                                  ),
+                                  Expanded(child: Divider()),
                                   Padding(
                                     padding:
                                         EdgeInsets.symmetric(
@@ -417,12 +387,9 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                                       ),
                                     ),
                                   ),
-                                  Expanded(
-                                    child: Divider(),
-                                  ),
+                                  Expanded(child: Divider()),
                                 ],
                               ),
-
                               const SizedBox(height: 18),
 
                               // GOOGLE SIGN IN
@@ -442,20 +409,16 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
                                 ),
                                 label: const Text(
                                   'Sign in with Google',
-                                  style: TextStyle(
-                                    fontSize: 17,
-                                  ),
+                                  style: TextStyle(fontSize: 17),
                                 ),
                                 style: OutlinedButton.styleFrom(
                                   minimumSize:
                                       const Size.fromHeight(54),
-                                  foregroundColor:
-                                      Colors.black87,
+                                  foregroundColor: Colors.black87,
                                   side: const BorderSide(
                                     color: Color(0xFFD6D9E1),
                                   ),
-                                  shape:
-                                      RoundedRectangleBorder(
+                                  shape: RoundedRectangleBorder(
                                     borderRadius:
                                         BorderRadius.circular(30),
                                   ),
@@ -477,6 +440,7 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
   }
 }
 
+// ACCOUNT INPUT FIELD
 class _AccountField extends StatelessWidget {
   const _AccountField({
     required this.controller,
@@ -527,6 +491,7 @@ class _AccountField extends StatelessWidget {
   }
 }
 
+// VEN TWIN BRAND
 class VenTwinBrand extends StatelessWidget {
   const VenTwinBrand({super.key});
 
@@ -560,6 +525,7 @@ class VenTwinBrand extends StatelessWidget {
   }
 }
 
+// BLUE WAVES BACKGROUND
 class _BlueWaves extends StatelessWidget {
   const _BlueWaves();
 
@@ -619,6 +585,5 @@ class _BlueWavesPainter extends CustomPainter {
   @override
   bool shouldRepaint(
     covariant CustomPainter oldDelegate,
-  ) =>
-      false;
+  ) => false;
 }

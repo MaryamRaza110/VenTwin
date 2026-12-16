@@ -113,19 +113,19 @@ class _VenTwinDashboardScreenState
 
     // Refresh the physical room's displayed sensor readings.
     _realSensorTimer = Timer.periodic(
-      const Duration(seconds: 60),
+      const Duration(seconds: 10),
       (_) => _applyLatestRealSensorData(),
     );
 
     // Update virtual room readings every minute.
     _virtualRoomTimer = Timer.periodic(
-      const Duration(seconds: 60),
+      const Duration(seconds: 10),
       (_) => _updateVirtualRooms(),
     );
 
     // Save room telemetry every minute.
     _supabaseSaveTimer = Timer.periodic(
-      const Duration(minutes: 1),
+      const Duration(minutes: 10),
       (_) => _saveAllRoomsToSupabase(),
     );
   }

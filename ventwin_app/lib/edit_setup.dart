@@ -1,6 +1,7 @@
 
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'mqtt_service.dart';
 
 class EditSetupScreen extends StatefulWidget {
   const EditSetupScreen({
@@ -169,6 +170,18 @@ Future<void> _saveChanges() async {
       'number_of_rooms': _totalRooms,
       'room_names': _roomNames,
     });
+
+    final mqttSent = await MqttService.publishSettingsOnce(
+  temperature: temperature,
+  humidity: humidity,
+);
+
+if (!mqttSent) {
+  debugPrint(
+    'WARNING: Edit Setup saved in Supabase, '
+    'but MQTT publishing failed.',
+  );
+}
 
     if (!mounted) return;
 

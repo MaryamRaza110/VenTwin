@@ -5,6 +5,7 @@ import 'package:geolocator/geolocator.dart';
 import 'package:geocoding/geocoding.dart';
 
 import 'dashboard_shell.dart';
+import 'mqtt_service.dart';
 
 const Color venTwinNavy = Color(0xFF0E3460);
 const Color venTwinBlue = Color(0xFF3477E8);
@@ -277,20 +278,31 @@ Future<void> _saveSettings() async {
       'room_names': roomNames,
     });
 
-    if (!mounted) return;
+    final mqttSent = await MqttService.publishSettingsOnce(
+  temperature: _temperatureSet.toDouble(),
+  humidity: _humiditySet,
+);
 
-    _showMessage(
-      'System settings saved successfully!',
-    );
+if (!mqttSent) {
+  debugPrint(
+    'WARNING: Settings saved in Supabase, '
+    'but MQTT publishing failed.',
+  );
+}
 
-    Navigator.pushReplacement(
-      context,
-      MaterialPageRoute(
-        builder: (_) => DashboardShell(
-  email: emailToSave,
-),
-      ),
-    );
+    
+if (!mounted) return;
+
+// Navigate to Dashboard after successful Supabase save.
+Navigator.of(context, rootNavigator: true).pushAndRemoveUntil(
+  MaterialPageRoute(
+    builder: (context) => DashboardShell(
+      email: emailToSave,
+    ),
+  ),
+  (route) => false,
+);
+
   } on PostgrestException catch (e) {
     _showMessage(
       'Supabase save failed: ${e.message}',
