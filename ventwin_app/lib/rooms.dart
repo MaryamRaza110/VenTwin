@@ -26,14 +26,19 @@ class _RoomsScreenState extends State<RoomsScreen>
   // Separate MQTT connection for Rooms.
   static const String broker = 'broker.mqtty.com';
   static const int port = 8883;
-  static const String clientId = 'ventwin-rooms';
+  late final String clientId =
+      'ventwin-rooms-${DateTime.now().millisecondsSinceEpoch}';
 
-  // Existing Rooms MQTT credentials.
-  static const String username = 'mq-jbsc2wqydw';
-  static const String password = 'VenTwinRooms';
+  // Use the same MQTTY account as the ESP32.
+  static const String username = 'mq-apfp64grfm';
+  static const String password = 'VenTwin32';
 
   static const String telemetryTopic =
       'venttwin/device01/telemetry';
+
+  // Room 1 schedule is sent to the ESP32 on this topic.
+  static const String physicalScheduleTopic =
+      'venttwin/device01/physical_schedule';
 
   MqttServerClient? _mqttClient;
 
@@ -197,6 +202,9 @@ class _RoomsScreenState extends State<RoomsScreen>
       );
 
       debugPrint('Rooms subscribed to $telemetryTopic');
+
+      // Send the latest saved Room 1 schedule after every MQTT connection.
+      await _publishCurrentPhysicalSchedule();
 
       if (mounted) {
         setState(() {});
@@ -383,6 +391,92 @@ class _RoomsScreenState extends State<RoomsScreen>
   }
 
   // --------------------------------------------------
+  // PUBLISH ROOM 1 SCHEDULE TO THE ESP32
+  // --------------------------------------------------
+
+  Future<void> _publishPhysicalSchedule({
+    required bool enabled,
+    String? scheduleDate,
+    String? startTime,
+    String? stopTime,
+    String? roomName,
+  }) async {
+    final client = _mqttClient;
+
+    if (!_mqttConnected ||
+        client == null ||
+        client.connectionStatus?.state != MqttConnectionState.connected) {
+      debugPrint(
+        'Room 1 schedule is saved in Supabase. '
+        'MQTT is offline; it will be published after reconnection.',
+      );
+      return;
+    }
+
+    final payload = jsonEncode({
+      'enabled': enabled,
+      'room_name': roomName ?? '',
+      'schedule_date': scheduleDate,
+      'start_time': startTime,
+      'stop_time': stopTime,
+    });
+
+    final builder = MqttClientPayloadBuilder()..addString(payload);
+
+    client.publishMessage(
+      physicalScheduleTopic,
+      MqttQos.atLeastOnce,
+      builder.payload!,
+      retain: true,
+    );
+
+    debugPrint('Room 1 schedule published: $payload');
+  }
+
+  Future<void> _publishCurrentPhysicalSchedule() async {
+    try {
+      final user = supabase.auth.currentUser;
+      if (user == null) return;
+
+      final roomNames = await _loadConfiguredRoomNames(user.id);
+      if (roomNames.isEmpty) {
+        await _publishPhysicalSchedule(enabled: false);
+        return;
+      }
+
+      final roomOneName = roomNames.first;
+
+      final saved = await supabase
+          .from('ventwin_room_settings')
+          .select('room_name, schedule_date, start_time, stop_time')
+          .eq('user_id', user.id)
+          .eq('original_room_name', roomOneName)
+          .maybeSingle();
+
+      final date = saved?['schedule_date']?.toString();
+      final start = saved?['start_time']?.toString();
+      final stop = saved?['stop_time']?.toString();
+
+      final enabled = date != null &&
+          date.isNotEmpty &&
+          start != null &&
+          start.isNotEmpty &&
+          stop != null &&
+          stop.isNotEmpty;
+
+      await _publishPhysicalSchedule(
+        enabled: enabled,
+        scheduleDate: enabled ? date : null,
+        startTime: enabled ? start : null,
+        stopTime: enabled ? stop : null,
+        roomName: saved?['room_name']?.toString() ?? roomOneName,
+      );
+    } catch (e) {
+      debugPrint('Could not publish saved Room 1 schedule: $e');
+    }
+  }
+
+  // --------------------------------------------------
   // SAVE ROOM SETTINGS
   // --------------------------------------------------
 
@@ -431,6 +525,13 @@ class _RoomsScreenState extends State<RoomsScreen>
         );
 
     await _loadRooms();
+
+    // Only the first configured room is connected to the physical ESP32 fan.
+    final configuredRoomNames = await _loadConfiguredRoomNames(user.id);
+    if (configuredRoomNames.isNotEmpty &&
+        configuredRoomNames.first == originalRoomName) {
+      await _publishCurrentPhysicalSchedule();
+    }
   }
 
   // --------------------------------------------------
@@ -583,8 +684,8 @@ class _RoomsScreenState extends State<RoomsScreen>
                     ),
                     const SizedBox(height: 10),
                     const Text(
-                      'These settings are saved in Supabase. '
-                      'They do not automatically control the fan yet.',
+                      'Room 1 schedule is saved in Supabase and sent '
+                      'to the ESP32 through MQTT.',
                       style: TextStyle(
                         fontSize: 12,
                         color: muted,
@@ -612,6 +713,18 @@ class _RoomsScreenState extends State<RoomsScreen>
                       ScaffoldMessenger.of(context).showSnackBar(
                         const SnackBar(
                           content: Text('Please enter a room name.'),
+                        ),
+                      );
+                      return;
+                    }
+
+                    if ((startTime != null || stopTime != null) &&
+                        selectedDate == null) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text(
+                            'Please select a schedule date.',
+                          ),
                         ),
                       );
                       return;
