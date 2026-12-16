@@ -3,10 +3,10 @@ import 'package:flutter/material.dart';
 
 import 'home.dart';
 import 'stats.dart';
-import 'rooms.dart';
+import 'rooms.dart' as rooms;
 import 'profile.dart';
 import 'navigation.dart';
-import 'mqtt_service.dart';
+import 'mqtt_service.dart' as mqtt;
 
 class DashboardShell extends StatefulWidget {
   final String email;
@@ -25,32 +25,29 @@ class _DashboardShellState extends State<DashboardShell> {
   int _selectedIndex = 0;
 
   // One shared MQTT connection for Home and Stats.
-  late final MqttService _mqtt;
-
+  late final mqtt.MqttService _mqtt;
   late final List<Widget> _screens;
 
   @override
   void initState() {
     super.initState();
 
-    _mqtt = MqttService();
+    _mqtt = mqtt.MqttService();
 
-    _screens = [
-      // INDEX 0: HOME
-      VenTwinDashboardScreen(
-        mqtt: _mqtt,
-        email: widget.email,
-      ),
+_screens = [
+  VenTwinDashboardScreen(
+    mqtt: _mqtt,
+    email: widget.email,
+  ),
 
-      // INDEX 1: WEATHER ICON (EXISTING STATS SCREEN)
-      StatsScreen(),
+  StatsScreen(),
 
-      // INDEX 2: ROOMS
-      const RoomsScreen(),
+  rooms.RoomsScreen(
+    telemetryStream: _mqtt.dataStream,
+  ),
 
-      // INDEX 3: PROFILE
-      const ProfileScreen(),
-    ];
+  const ProfileScreen(),
+];
   }
 
   void _onItemSelected(int index) {

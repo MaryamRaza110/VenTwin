@@ -1,25 +1,56 @@
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:mqtt_client/mqtt_client.dart';
+import 'package:mqtt_client/mqtt_server_client.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 class RoomsScreen extends StatefulWidget {
-  const RoomsScreen({super.key});
+  final Stream<Map<String, dynamic>> telemetryStream;
+
+  const RoomsScreen({
+    super.key,
+    required this.telemetryStream,
+  });
 
   @override
   State<RoomsScreen> createState() => _RoomsScreenState();
 }
 
-class _RoomsScreenState extends State<RoomsScreen> {
+class _RoomsScreenState extends State<RoomsScreen>
+    with WidgetsBindingObserver {
   final SupabaseClient supabase = Supabase.instance.client;
+
+  // Separate MQTT connection for Rooms.
+  static const String broker = 'broker.mqtty.com';
+  static const int port = 8883;
+  static const String clientId = 'ventwin-rooms';
+
+  // Existing Rooms MQTT credentials.
+  static const String username = 'mq-jbsc2wqydw';
+  static const String password = 'VenTwinRooms';
+
+  static const String telemetryTopic =
+      'venttwin/device01/telemetry';
+
+  MqttServerClient? _mqttClient;
+
+  bool _mqttConnected = false;
+  bool _mqttConnecting = false;
+
+  Map<String, dynamic>? _liveTelemetry;
 
   Timer? _refreshTimer;
 
   bool _isLoading = true;
+  bool _isLoadingRooms = false;
   String? _errorMessage;
 
   List<Map<String, dynamic>> _rooms = [];
+
+  Map<String, Map<String, dynamic>> _roomSettings = {};
 
   static const Color navy = Color(0xFF0E3460);
   static const Color blue = Color(0xFF2858B8);
@@ -29,77 +60,724 @@ class _RoomsScreenState extends State<RoomsScreen> {
   void initState() {
     super.initState();
 
-    _loadRooms();
+    WidgetsBinding.instance.addObserver(this);
 
+    _loadRooms();
+    _connectMqtt();
+
+    // Refresh Supabase room information and reconnect MQTT if needed.
     _refreshTimer = Timer.periodic(
-      const Duration(seconds: 3),
-      (_) => _loadRooms(),
+      const Duration(seconds: 5),
+      (_) {
+        _loadRooms();
+
+        if (!_mqttConnected && !_mqttConnecting) {
+          _connectMqtt();
+        }
+      },
     );
   }
 
+  // --------------------------------------------------
+  // MQTT CONNECTION
+  // --------------------------------------------------
+
+  Future<void> _connectMqtt() async {
+    if (_mqttConnecting || _mqttConnected) return;
+
+    _mqttConnecting = true;
+
+    MqttServerClient? client;
+
+    try {
+      client = MqttServerClient.withPort(
+        broker,
+        clientId,
+        port,
+      );
+
+      _mqttClient = client;
+
+      client.logging(on: true);
+      client.secure = true;
+      client.keepAlivePeriod = 30;
+      client.autoReconnect = false;
+      client.connectTimeoutPeriod = 10000;
+
+      client.connectionMessage = MqttConnectMessage()
+          .withClientIdentifier(clientId)
+          .authenticateAs(username, password)
+          .startClean();
+
+      client.onDisconnected = () {
+        _mqttConnected = false;
+
+        debugPrint('Rooms MQTT disconnected.');
+
+        if (mounted) {
+          setState(() {});
+        }
+      };
+
+      client.onSubscribed = (topic) {
+        debugPrint('Rooms subscribed successfully: $topic');
+      };
+
+      debugPrint('Rooms: Connecting to MQTTY...');
+      debugPrint('Rooms MQTT topic: $telemetryTopic');
+      debugPrint('Rooms MQTT client ID: $clientId');
+
+      await client.connect();
+
+      if (client.connectionStatus?.state !=
+          MqttConnectionState.connected) {
+        debugPrint(
+          'Rooms MQTT connection failed: '
+          '${client.connectionStatus}',
+        );
+
+        client.disconnect();
+        return;
+      }
+
+      _mqttConnected = true;
+
+      debugPrint('Rooms MQTT connected successfully!');
+
+      client.updates?.listen(
+        (messages) {
+          for (final received in messages) {
+            if (received.topic != telemetryTopic) {
+              continue;
+            }
+
+            final publishMessage =
+                received.payload as MqttPublishMessage;
+
+            final payload =
+                MqttPublishPayload.bytesToStringAsString(
+              publishMessage.payload.message,
+            );
+
+            debugPrint('Rooms MQTT data received: $payload');
+
+            try {
+              final decoded = jsonDecode(payload);
+
+              if (decoded is Map) {
+                final data = Map<String, dynamic>.from(decoded);
+
+                if (!mounted) return;
+
+                setState(() {
+                  _liveTelemetry = data;
+                });
+
+                debugPrint(
+                  'Rooms fan state updated: ${data['fan']}',
+                );
+              } else {
+                debugPrint(
+                  'Rooms: Telemetry is not a JSON object.',
+                );
+              }
+            } catch (e) {
+              debugPrint('Rooms MQTT JSON error: $e');
+            }
+          }
+        },
+        onError: (error) {
+          debugPrint('Rooms MQTT stream error: $error');
+        },
+      );
+
+      client.subscribe(
+        telemetryTopic,
+        MqttQos.atMostOnce,
+      );
+
+      debugPrint('Rooms subscribed to $telemetryTopic');
+
+      if (mounted) {
+        setState(() {});
+      }
+    } catch (e) {
+      _mqttConnected = false;
+
+      debugPrint('Rooms MQTT connection error: $e');
+
+      client?.disconnect();
+    } finally {
+      _mqttConnecting = false;
+
+      if (mounted) {
+        setState(() {});
+      }
+    }
+  }
+
+  // --------------------------------------------------
+  // GET LATEST CONFIGURED ROOMS FROM EDIT SETUP
+  // --------------------------------------------------
+
+  Future<List<String>> _loadConfiguredRoomNames(
+    String userId,
+  ) async {
+    final response = await supabase
+        .from('Edit Setup')
+        .select('room_names, number_of_rooms')
+        .eq('user_id', userId)
+        .order('created_at', ascending: false)
+        .limit(1)
+        .maybeSingle();
+
+    if (response == null) {
+      return [];
+    }
+
+    final rawNames = response['room_names'];
+
+    if (rawNames is! List) {
+      return [];
+    }
+
+    final List<String> roomNames = [];
+
+    for (final item in rawNames) {
+      final name = item.toString().trim();
+
+      if (name.isNotEmpty && !roomNames.contains(name)) {
+        roomNames.add(name);
+      }
+    }
+
+    return roomNames;
+  }
+
+  // --------------------------------------------------
+  // LOAD ROOMS AND SETTINGS FROM SUPABASE
+  // --------------------------------------------------
+
   Future<void> _loadRooms() async {
+    // Prevent multiple simultaneous refresh requests.
+    if (_isLoadingRooms) return;
+
+    _isLoadingRooms = true;
+
     try {
       final user = supabase.auth.currentUser;
 
       if (user == null) {
-        if (mounted) {
-          setState(() {
-            _isLoading = false;
-            _errorMessage = 'Please log in to view your rooms.';
-          });
-        }
+        if (!mounted) return;
+
+        setState(() {
+          _isLoading = false;
+          _errorMessage = 'Please log in to view your rooms.';
+        });
+
         return;
       }
 
-      final response = await supabase
+      // 1. Get the latest room names saved in Edit Setup.
+      final configuredRoomNames =
+          await _loadConfiguredRoomNames(user.id);
+
+      // 2. Get existing telemetry for this user.
+      final telemetryResponse = await supabase
           .from('ventwin_telemetry')
           .select()
           .eq('user_email', user.email ?? '')
           .order('recorded_at', ascending: false);
 
+      // Keep only the latest telemetry record for each room.
       final Map<String, Map<String, dynamic>> latestRooms = {};
 
-      for (final item in response) {
-        final roomName = item['room_name']?.toString() ?? '';
+      for (final item in telemetryResponse) {
+        final roomName =
+            item['room_name']?.toString().trim() ?? '';
 
         if (roomName.isEmpty) continue;
 
-        latestRooms.putIfAbsent(roomName, () => item);
+        latestRooms.putIfAbsent(
+          roomName,
+          () => Map<String, dynamic>.from(item),
+        );
       }
+
+      // 3. Get saved room names and schedules.
+      final settingsResponse = await supabase
+          .from('ventwin_room_settings')
+          .select()
+          .eq('user_id', user.id);
+
+      final Map<String, Map<String, dynamic>> settings = {};
+
+      for (final item in settingsResponse) {
+        final originalName =
+            item['original_room_name']?.toString() ?? '';
+
+        if (originalName.isNotEmpty) {
+          settings[originalName] =
+              Map<String, dynamic>.from(item);
+        }
+      }
+
+      // 4. Build the final room list using Edit Setup.
+      //
+      // Every configured room is included, even when no
+      // telemetry record exists for that room.
+      final List<Map<String, dynamic>> updatedRooms = [];
+
+      for (final roomName in configuredRoomNames) {
+        final telemetry = latestRooms[roomName];
+
+        updatedRooms.add({
+          ...?telemetry,
+          'room_name': roomName,
+          'temperature': telemetry?['temperature'],
+          'humidity': telemetry?['humidity'],
+          'fan': telemetry?['fan'] ?? 'OFF',
+          'button': telemetry?['button'] ?? 'RELEASED',
+          'mode': telemetry?['mode'] ?? 'AUTO',
+        });
+      }
+
+      // If the user has no Edit Setup record yet,
+      // temporarily fall back to rooms found in telemetry.
+      final finalRooms = configuredRoomNames.isEmpty &&
+              latestRooms.isNotEmpty
+          ? latestRooms.values.toList()
+          : updatedRooms;
 
       if (!mounted) return;
 
       setState(() {
-        _rooms = latestRooms.values.toList();
+        _rooms = finalRooms;
+        _roomSettings = settings;
         _isLoading = false;
         _errorMessage = null;
       });
+
+      debugPrint(
+        'Rooms loaded successfully: ${_rooms.length}',
+      );
+
+      for (final room in _rooms) {
+        debugPrint(
+          'Room: ${room['room_name']} | '
+          'Fan: ${room['fan']}',
+        );
+      }
     } catch (e) {
       debugPrint('Rooms loading error: $e');
 
-      if (mounted) {
-        setState(() {
-          _isLoading = false;
-          _errorMessage = 'Unable to load room information.';
-        });
-      }
+      if (!mounted) return;
+
+      setState(() {
+        _isLoading = false;
+        _errorMessage = 'Unable to load room information.';
+      });
+    } finally {
+      _isLoadingRooms = false;
     }
   }
 
+  // --------------------------------------------------
+  // SAVE ROOM SETTINGS
+  // --------------------------------------------------
+
+  Future<void> _saveRoomSettings({
+    required String originalRoomName,
+    required String newRoomName,
+    required DateTime? scheduleDate,
+    required TimeOfDay? startTime,
+    required TimeOfDay? stopTime,
+  }) async {
+    final user = supabase.auth.currentUser;
+
+    if (user == null) {
+      throw Exception('Please log in first.');
+    }
+
+    String? formatTime(TimeOfDay? time) {
+      if (time == null) return null;
+
+      final hour = time.hour.toString().padLeft(2, '0');
+      final minute = time.minute.toString().padLeft(2, '0');
+
+      return '$hour:$minute:00';
+    }
+
+    final data = {
+      'user_id': user.id,
+      'user_email': user.email ?? '',
+      'original_room_name': originalRoomName,
+      'room_name': newRoomName.trim(),
+      'schedule_date': scheduleDate == null
+          ? null
+          : '${scheduleDate.year}-'
+              '${scheduleDate.month.toString().padLeft(2, '0')}-'
+              '${scheduleDate.day.toString().padLeft(2, '0')}',
+      'start_time': formatTime(startTime),
+      'stop_time': formatTime(stopTime),
+      'updated_at': DateTime.now().toUtc().toIso8601String(),
+    };
+
+    await supabase
+        .from('ventwin_room_settings')
+        .upsert(
+          data,
+          onConflict: 'user_id,original_room_name',
+        );
+
+    await _loadRooms();
+  }
+
+  // --------------------------------------------------
+  // ROOM EDIT DIALOG
+  // --------------------------------------------------
+
+  Future<void> _editRoom(
+    Map<String, dynamic> room,
+  ) async {
+    final originalRoomName =
+        room['room_name']?.toString() ?? 'Room';
+
+    final existing =
+        _roomSettings[originalRoomName] ?? {};
+
+    final nameController = TextEditingController(
+      text: existing['room_name']?.toString() ??
+          originalRoomName,
+    );
+
+    DateTime? selectedDate;
+
+    final savedDate =
+        existing['schedule_date']?.toString();
+
+    if (savedDate != null && savedDate.isNotEmpty) {
+      selectedDate = DateTime.tryParse(savedDate);
+    }
+
+    TimeOfDay? startTime = _parseTime(existing['start_time']);
+    TimeOfDay? stopTime = _parseTime(existing['stop_time']);
+
+    await showDialog(
+      context: context,
+      builder: (dialogContext) {
+        return StatefulBuilder(
+          builder: (context, dialogSetState) {
+            return AlertDialog(
+              backgroundColor: Colors.white,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(22),
+              ),
+              title: const Text(
+                'Edit Room',
+                style: TextStyle(
+                  color: navy,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Room Name',
+                      style: TextStyle(
+                        color: navy,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 7),
+                    TextField(
+                      controller: nameController,
+                      decoration: InputDecoration(
+                        hintText: 'Enter room name',
+                        prefixIcon: const Icon(
+                          Icons.meeting_room_outlined,
+                          color: blue,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+                    const Text(
+                      'Fan Timer Schedule',
+                      style: TextStyle(
+                        color: navy,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    _dialogOption(
+                      icon: Icons.calendar_month_rounded,
+                      title: 'Schedule Date',
+                      value: selectedDate == null
+                          ? 'Select date'
+                          : '${selectedDate!.day}/'
+                              '${selectedDate!.month}/'
+                              '${selectedDate!.year}',
+                      onTap: () async {
+                        final picked = await showDatePicker(
+                          context: dialogContext,
+                          initialDate:
+                              selectedDate ?? DateTime.now(),
+                          firstDate: DateTime(2020),
+                          lastDate: DateTime(2100),
+                        );
+
+                        if (picked != null) {
+                          dialogSetState(() {
+                            selectedDate = picked;
+                          });
+                        }
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    _dialogOption(
+                      icon: Icons.access_time_rounded,
+                      title: 'Start Time',
+                      value: startTime == null
+                          ? 'Select start time'
+                          : startTime!.format(context),
+                      onTap: () async {
+                        final picked = await showTimePicker(
+                          context: dialogContext,
+                          initialTime:
+                              startTime ?? TimeOfDay.now(),
+                        );
+
+                        if (picked != null) {
+                          dialogSetState(() {
+                            startTime = picked;
+                          });
+                        }
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    _dialogOption(
+                      icon: Icons.timer_off_outlined,
+                      title: 'Stop Time',
+                      value: stopTime == null
+                          ? 'Select stop time'
+                          : stopTime!.format(context),
+                      onTap: () async {
+                        final picked = await showTimePicker(
+                          context: dialogContext,
+                          initialTime:
+                              stopTime ?? TimeOfDay.now(),
+                        );
+
+                        if (picked != null) {
+                          dialogSetState(() {
+                            stopTime = picked;
+                          });
+                        }
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    const Text(
+                      'These settings are saved in Supabase. '
+                      'They do not automatically control the fan yet.',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: muted,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () {
+                    Navigator.pop(dialogContext);
+                  },
+                  child: const Text('Cancel'),
+                ),
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: blue,
+                    foregroundColor: Colors.white,
+                  ),
+                  onPressed: () async {
+                    final newName = nameController.text.trim();
+
+                    if (newName.isEmpty) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('Please enter a room name.'),
+                        ),
+                      );
+                      return;
+                    }
+
+                    if ((startTime == null) !=
+                        (stopTime == null)) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text(
+                            'Please select both start and stop times.',
+                          ),
+                        ),
+                      );
+                      return;
+                    }
+
+                    try {
+                      await _saveRoomSettings(
+                        originalRoomName: originalRoomName,
+                        newRoomName: newName,
+                        scheduleDate: selectedDate,
+                        startTime: startTime,
+                        stopTime: stopTime,
+                      );
+
+                      if (!dialogContext.mounted) return;
+
+                      Navigator.pop(dialogContext);
+
+                      if (!mounted) return;
+
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text(
+                            'Room settings saved successfully.',
+                          ),
+                        ),
+                      );
+                    } catch (e) {
+                      if (!mounted) return;
+
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            'Could not save settings: $e',
+                          ),
+                        ),
+                      );
+                    }
+                  },
+                  child: const Text('Save Changes'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+
+    nameController.dispose();
+  }
+
+  Widget _dialogOption({
+    required IconData icon,
+    required String title,
+    required String value,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(12),
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: const Color(0xFFF3F7FD),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: const Color(0xFFDCE7F5),
+          ),
+        ),
+        child: Row(
+          children: [
+            Icon(icon, color: blue, size: 21),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: muted,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    value,
+                    style: const TextStyle(
+                      fontSize: 14,
+                      color: navy,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const Icon(
+              Icons.edit_rounded,
+              color: blue,
+              size: 17,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  TimeOfDay? _parseTime(dynamic value) {
+    if (value == null) return null;
+
+    final parts = value.toString().split(':');
+
+    if (parts.length < 2) return null;
+
+    final hour = int.tryParse(parts[0]);
+    final minute = int.tryParse(parts[1]);
+
+    if (hour == null || minute == null) return null;
+
+    return TimeOfDay(hour: hour, minute: minute);
+  }
+
+  // --------------------------------------------------
+  // TELEMETRY HELPERS
+  // --------------------------------------------------
+
   double _toDouble(dynamic value) {
     if (value is num) return value.toDouble();
+
     return double.tryParse(value?.toString() ?? '') ?? 0;
   }
 
   bool _isFanOn(dynamic value) {
-    return value?.toString().trim().toUpperCase() == 'ON';
+    if (value is bool) return value;
+
+    if (value is num) return value != 0;
+
+    final text = value?.toString().trim().toUpperCase();
+
+    return text == 'ON' ||
+        text == 'TRUE' ||
+        text == '1';
   }
 
-  @override
-  void dispose() {
-    _refreshTimer?.cancel();
-    super.dispose();
+  String _displayRoomName(Map<String, dynamic> room) {
+    final original = room['room_name']?.toString() ?? 'Room';
+
+    return _roomSettings[original]?['room_name']?.toString() ??
+        original;
   }
+
+  // --------------------------------------------------
+  // BUILD SCREEN
+  // --------------------------------------------------
 
   @override
   Widget build(BuildContext context) {
@@ -120,7 +798,9 @@ class _RoomsScreenState extends State<RoomsScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
+                      padding: const EdgeInsets.fromLTRB(
+                        20, 20, 20, 12,
+                      ),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -158,8 +838,29 @@ class _RoomsScreenState extends State<RoomsScreen> {
                                 ),
                               ),
                               const Spacer(),
+                              Icon(
+                                Icons.circle,
+                                size: 9,
+                                color: _mqttConnected
+                                    ? Colors.green
+                                    : Colors.red,
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                _mqttConnected ? 'Live' : 'Offline',
+                                style: const TextStyle(
+                                  color: muted,
+                                  fontSize: 11,
+                                ),
+                              ),
                               IconButton(
-                                onPressed: _loadRooms,
+                                onPressed: () {
+                                  _loadRooms();
+
+                                  if (!_mqttConnected) {
+                                    _connectMqtt();
+                                  }
+                                },
                                 icon: const Icon(
                                   Icons.refresh_rounded,
                                   color: blue,
@@ -225,36 +926,11 @@ class _RoomsScreenState extends State<RoomsScreen> {
 
     if (_rooms.isEmpty) {
       return const Center(
-        child: Padding(
-          padding: EdgeInsets.all(25),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                Icons.meeting_room_outlined,
-                size: 55,
-                color: Color(0xFF94A3B8),
-              ),
-              SizedBox(height: 12),
-              Text(
-                'No room data available yet.',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                  color: navy,
-                ),
-              ),
-              SizedBox(height: 6),
-              Text(
-                'Room information will appear here after telemetry is saved.',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 13,
-                  color: muted,
-                ),
-              ),
-            ],
+        child: Text(
+          'No rooms have been configured yet.',
+          style: TextStyle(
+            color: navy,
+            fontWeight: FontWeight.w600,
           ),
         ),
       );
@@ -262,7 +938,8 @@ class _RoomsScreenState extends State<RoomsScreen> {
 
     return GridView.builder(
       padding: const EdgeInsets.fromLTRB(16, 0, 16, 25),
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+      gridDelegate:
+          const SliverGridDelegateWithFixedCrossAxisCount(
         crossAxisCount: 2,
         crossAxisSpacing: 14,
         mainAxisSpacing: 14,
@@ -270,22 +947,42 @@ class _RoomsScreenState extends State<RoomsScreen> {
       ),
       itemCount: _rooms.length,
       itemBuilder: (context, index) {
-        return _buildRoomCard(_rooms[index]);
+        return _buildRoomCard(_rooms[index], index);
       },
     );
   }
 
-  Widget _buildRoomCard(Map<String, dynamic> room) {
-    final String roomName =
+  Widget _buildRoomCard(
+    Map<String, dynamic> room,
+    int index,
+  ) {
+    final originalName =
         room['room_name']?.toString() ?? 'Room';
 
-    final double temperature =
-        _toDouble(room['temperature']);
+    final isPhysicalRoom = index == 0;
 
-    final double humidity =
-        _toDouble(room['humidity']);
+    // First room follows live ESP32 MQTT telemetry.
+    // Other rooms use their latest Supabase telemetry.
+    final telemetry = isPhysicalRoom &&
+            _liveTelemetry != null
+        ? _liveTelemetry!
+        : room;
 
-    final bool fanOn = _isFanOn(room['fan']);
+    final temperatureValue = telemetry['temperature'];
+    final humidityValue = telemetry['humidity'];
+
+    final hasTemperature = temperatureValue != null;
+    final hasHumidity = humidityValue != null;
+
+    final temperature = _toDouble(temperatureValue);
+    final humidity = _toDouble(humidityValue);
+    final fanOn = _isFanOn(telemetry['fan']);
+
+    final roomName = _displayRoomName(room);
+
+    final hasSchedule =
+        _roomSettings[originalName]?['start_time'] != null &&
+        _roomSettings[originalName]?['stop_time'] != null;
 
     return Container(
       padding: const EdgeInsets.all(10),
@@ -297,7 +994,8 @@ class _RoomsScreenState extends State<RoomsScreen> {
         ),
         boxShadow: [
           BoxShadow(
-            color: const Color(0xFF1A3B6E).withValues(alpha: 0.07),
+            color: const Color(0xFF1A3B6E)
+                .withValues(alpha: 0.07),
             blurRadius: 14,
             offset: const Offset(0, 5),
           ),
@@ -306,7 +1004,6 @@ class _RoomsScreenState extends State<RoomsScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Room name
           Row(
             children: [
               const Icon(
@@ -327,12 +1024,20 @@ class _RoomsScreenState extends State<RoomsScreen> {
                   ),
                 ),
               ),
+              InkWell(
+                onTap: () => _editRoom(room),
+                borderRadius: BorderRadius.circular(20),
+                child: const Padding(
+                  padding: EdgeInsets.all(5),
+                  child: Icon(
+                    Icons.edit_rounded,
+                    color: blue,
+                    size: 17,
+                  ),
+                ),
+              ),
             ],
           ),
-
-          const SizedBox(height: 5),
-
-          // Virtual fan
           Expanded(
             child: Center(
               child: VirtualFan(
@@ -341,8 +1046,6 @@ class _RoomsScreenState extends State<RoomsScreen> {
               ),
             ),
           ),
-
-          // Fan status
           Center(
             child: Container(
               padding: const EdgeInsets.symmetric(
@@ -367,14 +1070,10 @@ class _RoomsScreenState extends State<RoomsScreen> {
               ),
             ),
           ),
-
           const Divider(
             color: Color(0xFFE8EEF6),
             height: 12,
-            thickness: 1,
           ),
-
-          // Temperature
           Row(
             children: [
               const Icon(
@@ -385,9 +1084,9 @@ class _RoomsScreenState extends State<RoomsScreen> {
               const SizedBox(width: 4),
               Expanded(
                 child: Text(
-                  '${temperature.toStringAsFixed(1)}°C',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                  hasTemperature
+                      ? '${temperature.toStringAsFixed(1)}°C'
+                      : '--°C',
                   style: const TextStyle(
                     color: navy,
                     fontSize: 12,
@@ -395,37 +1094,59 @@ class _RoomsScreenState extends State<RoomsScreen> {
                   ),
                 ),
               ),
-            ],
-          ),
-
-          const SizedBox(height: 3),
-
-          // Humidity
-          Row(
-            children: [
               const Icon(
                 Icons.water_drop_rounded,
-                size: 17,
+                size: 16,
                 color: Color(0xFF2D83D5),
               ),
-              const SizedBox(width: 4),
-              Expanded(
-                child: Text(
-                  '${humidity.toStringAsFixed(0)}%',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: navy,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                  ),
+              const SizedBox(width: 3),
+              Text(
+                hasHumidity
+                    ? '${humidity.toStringAsFixed(0)}%'
+                    : '--%',
+                style: const TextStyle(
+                  color: navy,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
                 ),
               ),
             ],
           ),
+          if (hasSchedule) ...[
+            const SizedBox(height: 4),
+            const Row(
+              children: [
+                Icon(
+                  Icons.schedule_rounded,
+                  color: blue,
+                  size: 13,
+                ),
+                SizedBox(width: 4),
+                Text(
+                  'Schedule saved',
+                  style: TextStyle(
+                    color: blue,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ],
         ],
       ),
     );
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+
+    _refreshTimer?.cancel();
+
+    _mqttClient?.disconnect();
+
+    super.dispose();
   }
 }
 
@@ -511,7 +1232,11 @@ class _VirtualFanPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final center = Offset(size.width / 2, size.height / 2);
+    final center = Offset(
+      size.width / 2,
+      size.height / 2,
+    );
+
     final scale = size.width / 70;
 
     final bladePaint = Paint()
@@ -519,7 +1244,6 @@ class _VirtualFanPainter extends CustomPainter {
       ..style = PaintingStyle.fill
       ..isAntiAlias = true;
 
-    // Draw four curved fan blades.
     for (int i = 0; i < 4; i++) {
       canvas.save();
       canvas.translate(center.dx, center.dy);
@@ -548,28 +1272,23 @@ class _VirtualFanPainter extends CustomPainter {
       canvas.restore();
     }
 
-    // Center hub
     canvas.drawCircle(
       center,
       7 * scale,
-      Paint()
-        ..color = const Color(0xFF0E3460)
-        ..style = PaintingStyle.fill
-        ..isAntiAlias = true,
+      Paint()..color = const Color(0xFF0E3460),
     );
 
     canvas.drawCircle(
       center,
       3.5 * scale,
-      Paint()
-        ..color = Colors.white
-        ..style = PaintingStyle.fill
-        ..isAntiAlias = true,
+      Paint()..color = Colors.white,
     );
   }
 
   @override
-  bool shouldRepaint(covariant _VirtualFanPainter oldDelegate) {
+  bool shouldRepaint(
+    covariant _VirtualFanPainter oldDelegate,
+  ) {
     return oldDelegate.color != color;
   }
 }
