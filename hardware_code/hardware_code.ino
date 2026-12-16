@@ -133,21 +133,38 @@ void loop() {
 
   VentTwinMQTT::loop();
 
+  
+
   // ---------------------------------
   // 1. PUSH BUTTON CONTROL
   // ---------------------------------
+
+  const bool scheduleControlsFan =
+    VentTwinMQTT::physicalScheduleHasControl();
+
+// Ignore any pending remote command while the schedule is active.
+if (scheduleControlsFan && VentTwinMQTT::remoteCommandReceived()) {
+  VentTwinMQTT::remoteCommandReceived() = false;
+}
 
 
   // ---------------------------------
   // HANDLE COMMAND RECEIVED FROM HOME SCREEN
   // ---------------------------------
 
-  if (VentTwinMQTT::remoteCommandReceived()) {
+  if (!scheduleControlsFan &&
+    VentTwinMQTT::remoteCommandReceived()) {
 
     bool requestedFanState = VentTwinMQTT::remoteFanState();
 
     Serial.println();
     Serial.println("REMOTE MQTT COMMAND RECEIVED");
+
+    Serial.print("Current ESP32 Unix Time: ");
+Serial.println((long)time(nullptr));
+
+Serial.print("ESP32 Time Valid: ");
+Serial.println(time(nullptr) >= 1700000000 ? "YES" : "NO");
 
     // Give manual control priority over normal automatic operation.
     manualOverride = true;
@@ -182,7 +199,8 @@ void loop() {
       Serial.println(buttonText());
 
       // Detect button press
-      if (stableButtonState == BUTTON_PRESSED_LEVEL) {
+      if (stableButtonState == BUTTON_PRESSED_LEVEL &&
+    !scheduleControlsFan) {
 
         manualOverride = true;
 
@@ -219,9 +237,10 @@ void loop() {
   // ---------------------------------
 
   if (
-    resumeTimerActive &&
-    millis() - resumeTimerStart >= FAN_RESUME_DELAY_MS
-  ) {
+  !scheduleControlsFan &&
+  resumeTimerActive &&
+  millis() - resumeTimerStart >= FAN_RESUME_DELAY_MS
+) {
 
     resumeTimerActive = false;
     manualOverride = false;
@@ -321,7 +340,8 @@ void loop() {
       }
 
       // Automatic state changed
-      else if (autoFanState != previousAutoState) {
+      else if (autoFanState != previousAutoState &&
+         !scheduleControlsFan) {
 
         Serial.println("Hysteresis threshold crossed!");
 
@@ -349,7 +369,7 @@ void loop() {
       }
 
       // Normal automatic operation
-      else if (!manualOverride) {
+      else if (!manualOverride && !scheduleControlsFan) {
 
         if (getActualFanState() != autoFanState) {
 
@@ -424,4 +444,38 @@ void loop() {
       Serial.println("====================================");
     }
   }
+
+  // =====================================
+  // FINAL PHYSICAL SCHEDULE PRIORITY
+  // The active Room 1 schedule has final
+  // authority over the physical fan relay.
+  // =====================================
+
+  const bool scheduleActiveNow =
+    VentTwinMQTT::physicalScheduleHasControl();
+
+  if (scheduleActiveNow) {
+
+    resumeTimerActive = false;
+    manualOverride = true;
+
+    if (!getActualFanState()) {
+      Serial.println("ROOM 1 SCHEDULE: FORCING FAN ON");
+      setFan(true);
+    }
+
+    // Ignore commands received while the schedule controls the fan.
+    VentTwinMQTT::remoteCommandReceived() = false;
+
+  }
+  else if (VentTwinMQTT::physicalScheduleJustStopped()) {
+
+    resumeTimerActive = false;
+    manualOverride = true;
+
+    Serial.println("ROOM 1 SCHEDULE: FORCING FAN OFF");
+    setFan(false);
+
+  }
+
 }

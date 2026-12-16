@@ -7,6 +7,7 @@
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
 #include <cstring>
+#include <stdio.h>
 #include <time.h>
 
 // =====================================
@@ -21,6 +22,7 @@
 
 #define MQTT_TELEMETRY_TOPIC "venttwin/device01/telemetry"
 #define MQTT_COMMAND_TOPIC   "venttwin/device01/command"
+#define MQTT_SCHEDULE_TOPIC  "venttwin/device01/physical_schedule"
 
 // =====================================
 // TLS ROOT CERTIFICATE
@@ -193,6 +195,266 @@ namespace VentTwinMQTT {
   }
 
   // =====================================
+  // ONE-TIME PHYSICAL FAN SCHEDULE
+  // =====================================
+
+  inline bool& scheduleEnabled() {
+    static bool value = false;
+    return value;
+  }
+
+  inline String& scheduleDate() {
+    static String value = "";
+    return value;
+  }
+
+  inline String& scheduleStartTime() {
+    static String value = "";
+    return value;
+  }
+
+  inline String& scheduleStopTime() {
+    static String value = "";
+    return value;
+  }
+
+  inline bool& previousScheduleActive() {
+    static bool value = false;
+    return value;
+  }
+
+  inline bool& scheduleStoppedEvent() {
+    static bool value = false;
+    return value;
+  }
+
+  inline String jsonStringValue(const String& json, const char* key) {
+    const String token = String("\"") + key + "\"";
+    int keyPosition = json.indexOf(token);
+    if (keyPosition < 0) return "";
+
+    int colonPosition = json.indexOf(':', keyPosition + token.length());
+    if (colonPosition < 0) return "";
+
+    int quoteStart = json.indexOf('"', colonPosition + 1);
+    if (quoteStart < 0) return "";
+
+    int quoteEnd = json.indexOf('"', quoteStart + 1);
+    if (quoteEnd < 0) return "";
+
+    return json.substring(quoteStart + 1, quoteEnd);
+  }
+
+  inline bool jsonBooleanValue(const String& json, const char* key) {
+    const String token = String("\"") + key + "\"";
+    int keyPosition = json.indexOf(token);
+    if (keyPosition < 0) return false;
+
+    int colonPosition = json.indexOf(':', keyPosition + token.length());
+    if (colonPosition < 0) return false;
+
+    String value = json.substring(colonPosition + 1);
+    value.trim();
+    value.toLowerCase();
+    return value.startsWith("true");
+  }
+
+  inline bool makeScheduleTime(
+    const String& dateText,
+    const String& timeText,
+    bool nextDay,
+    time_t& output
+  ) {
+    int year, month, day, hour, minute, second = 0;
+
+    if (sscanf(dateText.c_str(), "%d-%d-%d", &year, &month, &day) != 3) {
+      return false;
+    }
+
+    if (sscanf(timeText.c_str(), "%d:%d:%d", &hour, &minute, &second) < 2) {
+      return false;
+    }
+
+    if (year < 2020 || month < 1 || month > 12 ||
+        day < 1 || day > 31 || hour < 0 || hour > 23 ||
+        minute < 0 || minute > 59 || second < 0 || second > 59) {
+      return false;
+    }
+
+    struct tm target = {};
+    target.tm_year = year - 1900;
+    target.tm_mon = month - 1;
+    target.tm_mday = day + (nextDay ? 1 : 0);
+    target.tm_hour = hour;
+    target.tm_min = minute;
+    target.tm_sec = second;
+    target.tm_isdst = -1;
+
+    output = mktime(&target);
+    return output != (time_t)-1;
+  }
+
+  inline bool physicalScheduleIsActive() {
+    if (!scheduleEnabled()) return false;
+
+    // Do not trust an unset ESP32 clock. MQTT over TLS also needs valid time.
+    const time_t now = time(nullptr);
+    if (now < 1700000000) return false;
+
+    struct tm localNow = {};
+    if (localtime_r(&now, &localNow) == nullptr) return false;
+
+    char today[11];
+    snprintf(
+      today,
+      sizeof(today),
+      "%04d-%02d-%02d",
+      localNow.tm_year + 1900,
+      localNow.tm_mon + 1,
+      localNow.tm_mday
+    );
+
+    int startHour = -1, startMinute = -1;
+    int stopHour = -1, stopMinute = -1;
+
+    if (sscanf(scheduleStartTime().c_str(), "%d:%d", &startHour, &startMinute) != 2 ||
+        sscanf(scheduleStopTime().c_str(), "%d:%d", &stopHour, &stopMinute) != 2) {
+      return false;
+    }
+
+    if (startHour < 0 || startHour > 23 || startMinute < 0 || startMinute > 59 ||
+        stopHour < 0 || stopHour > 23 || stopMinute < 0 || stopMinute > 59) {
+      return false;
+    }
+
+    const int startOfDay = startHour * 60 + startMinute;
+    const int stopOfDay = stopHour * 60 + stopMinute;
+    const int nowOfDay = localNow.tm_hour * 60 + localNow.tm_min;
+
+    if (scheduleDate() == String(today)) {
+      // Same-day schedule.
+      if (stopOfDay > startOfDay) {
+        return nowOfDay >= startOfDay && nowOfDay < stopOfDay;
+      }
+
+      // Overnight schedule: starts on the selected date and ends tomorrow.
+      return nowOfDay >= startOfDay;
+    }
+
+    // Only an overnight schedule can remain active on the following date.
+    if (stopOfDay >= startOfDay) return false;
+
+    int year = 0, month = 0, day = 0;
+    if (sscanf(scheduleDate().c_str(), "%d-%d-%d", &year, &month, &day) != 3) {
+      return false;
+    }
+
+    struct tm scheduledDay = {};
+    scheduledDay.tm_year = year - 1900;
+    scheduledDay.tm_mon = month - 1;
+    scheduledDay.tm_mday = day;
+    scheduledDay.tm_hour = 12;
+    scheduledDay.tm_isdst = -1;
+
+    const time_t scheduledEpoch = mktime(&scheduledDay);
+    if (scheduledEpoch == (time_t)-1) return false;
+
+    const time_t tomorrowEpoch = scheduledEpoch + 24 * 60 * 60;
+    struct tm tomorrow = {};
+    if (localtime_r(&tomorrowEpoch, &tomorrow) == nullptr) return false;
+
+    if (localNow.tm_year != tomorrow.tm_year ||
+        localNow.tm_yday != tomorrow.tm_yday) {
+      return false;
+    }
+
+    return nowOfDay < stopOfDay;
+  }
+
+  inline bool physicalScheduleHasControl() {
+    return physicalScheduleIsActive();
+  }
+
+  inline bool scheduledFanOn() {
+    return physicalScheduleIsActive();
+  }
+
+  inline bool physicalScheduleJustStopped() {
+    const bool stopped = scheduleStoppedEvent();
+    scheduleStoppedEvent() = false;
+    return stopped;
+  }
+
+  inline void updatePhysicalScheduleState() {
+    const bool activeNow = physicalScheduleIsActive();
+
+    if (!previousScheduleActive() && activeNow) {
+      Serial.println("PHYSICAL SCHEDULE IS ACTIVE: FAN MUST BE ON.");
+    }
+
+    if (previousScheduleActive() && !activeNow) {
+      scheduleStoppedEvent() = true;
+      Serial.println("PHYSICAL SCHEDULE FINISHED: FAN MUST BE OFF.");
+    }
+
+    previousScheduleActive() = activeNow;
+  }
+
+  inline void receivePhysicalSchedule(const String& json) {
+    const bool enabled = jsonBooleanValue(json, "enabled");
+
+    if (!enabled) {
+      // If a schedule is cleared while it is running, stop the fan once.
+      if (previousScheduleActive()) {
+        scheduleStoppedEvent() = true;
+      }
+      scheduleEnabled() = false;
+      scheduleDate() = "";
+      scheduleStartTime() = "";
+      scheduleStopTime() = "";
+      previousScheduleActive() = false;
+      Serial.println("Physical fan schedule cleared.");
+      return;
+    }
+
+    const String date = jsonStringValue(json, "schedule_date");
+    const String start = jsonStringValue(json, "start_time");
+    const String stop = jsonStringValue(json, "stop_time");
+
+    if (date.length() != 10 || start.length() < 5 || stop.length() < 5) {
+      Serial.println("Invalid physical schedule received.");
+      return;
+    }
+
+    scheduleDate() = date;
+    scheduleStartTime() = start;
+    scheduleStopTime() = stop;
+    scheduleEnabled() = true;
+    previousScheduleActive() = false;
+    scheduleStoppedEvent() = false;
+
+    Serial.println("Physical fan schedule received:");
+    Serial.print("Date: ");
+    Serial.println(scheduleDate());
+    Serial.print("Start: ");
+    Serial.println(scheduleStartTime());
+    Serial.print("Stop: ");
+    Serial.println(scheduleStopTime());
+
+    time_t now = time(nullptr);
+    if (now >= 1700000000) {
+      struct tm localNow = {};
+      localtime_r(&now, &localNow);
+      char clockText[24];
+      strftime(clockText, sizeof(clockText), "%Y-%m-%d %H:%M:%S", &localNow);
+      Serial.print("ESP32 local clock: ");
+      Serial.println(clockText);
+    } else {
+      Serial.println("WARNING: ESP32 clock is not synchronized yet.");
+    }
+  }
+
+  // =====================================
   // RECEIVE COMMANDS FROM FLUTTER
   // =====================================
 
@@ -201,7 +463,6 @@ namespace VentTwinMQTT {
     byte* payload,
     unsigned int length
   ) {
-
     String receivedTopic = String(topic);
     String message = "";
 
@@ -210,41 +471,36 @@ namespace VentTwinMQTT {
     }
 
     message.trim();
-    message.toUpperCase();
 
     Serial.println();
-    Serial.println("========== MQTT COMMAND ==========");
+    Serial.println("========== MQTT MESSAGE ==========");
     Serial.print("Topic: ");
     Serial.println(receivedTopic);
-    Serial.print("Command: ");
-    Serial.println(message);
 
     if (receivedTopic == MQTT_COMMAND_TOPIC) {
+      String command = message;
+      command.toUpperCase();
 
-      if (message == "ON") {
+      Serial.print("Command: ");
+      Serial.println(command);
 
+      if (command == "ON") {
         digitalWrite(RELAY_PIN, RELAY_ON);
-
         remoteFanState() = true;
         remoteCommandReceived() = true;
-
         Serial.println("Remote command: FAN ON");
-        Serial.println("Relay turned ON");
-
-      } else if (message == "OFF") {
-
+      } else if (command == "OFF") {
         digitalWrite(RELAY_PIN, RELAY_OFF);
-
         remoteFanState() = false;
         remoteCommandReceived() = true;
-
         Serial.println("Remote command: FAN OFF");
-        Serial.println("Relay turned OFF");
-
       } else {
-
         Serial.println("Unknown MQTT command!");
       }
+    } else if (receivedTopic == MQTT_SCHEDULE_TOPIC) {
+      Serial.print("Schedule payload: ");
+      Serial.println(message);
+      receivePhysicalSchedule(message);
     }
 
     Serial.println("==================================");
@@ -431,12 +687,18 @@ WiFi.begin(newSSID.c_str(), newPassword.c_str());
 
     Serial.println("Synchronizing time for TLS...");
 
+    // First synchronize the system clock with UTC using NTP.
     configTime(
-      3600,
+      0,
       0,
       "pool.ntp.org",
       "time.google.com"
     );
+
+    // Apply Italy's timezone AFTER configTime().
+    // CET in winter (UTC+1), CEST in summer (UTC+2).
+    setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);
+    tzset();
 
     unsigned long start = millis();
 
@@ -478,7 +740,7 @@ WiFi.begin(newSSID.c_str(), newPassword.c_str());
     digitalWrite(RELAY_PIN, RELAY_OFF);
 
     client().setCallback(mqttCallback);
-    client().setBufferSize(256);
+    client().setBufferSize(512);
     client().setServer(MQTT_SERVER, MQTT_PORT);
 
     Serial.println();
@@ -619,6 +881,12 @@ WiFi.begin(newSSID.c_str(), newPassword.c_str());
         Serial.println("Command subscription failed!");
       }
 
+      if (client().subscribe(MQTT_SCHEDULE_TOPIC)) {
+        Serial.println("Subscribed to physical schedule topic!");
+      } else {
+        Serial.println("Physical schedule subscription failed!");
+      }
+
     } else {
 
       Serial.print("Connection failed, MQTT state = ");
@@ -650,6 +918,9 @@ WiFi.begin(newSSID.c_str(), newPassword.c_str());
     if (client().connected()) {
       client().loop();
     }
+
+    // Check the schedule continuously, not only when MQTT messages arrive.
+    updatePhysicalScheduleState();
   }
 
   // =====================================
