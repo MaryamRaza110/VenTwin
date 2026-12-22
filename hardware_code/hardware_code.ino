@@ -12,12 +12,8 @@
 #define RELAY_ON    HIGH
 #define RELAY_OFF   LOW
 
-// Hysteresis thresholds
-const float TEMP_ON     = 30.0;
-const float HUMIDITY_ON = 90.0;
-
-const float TEMP_OFF     = 29.0;
-const float HUMIDITY_OFF = 85.0;
+// No fixed temperature or humidity thresholds.
+// All thresholds are received from MQTT through MqttCloud.h.
 
 // 30-second pause before automatic fan resumes
 const unsigned long FAN_RESUME_DELAY_MS = 30000;
@@ -55,7 +51,6 @@ unsigned long resumeTimerStart = 0;
 // =================================
 
 bool getActualFanState() {
-
   return digitalRead(RELAY_PIN) == RELAY_ON;
 }
 
@@ -64,18 +59,16 @@ bool getActualFanState() {
 // FAN CONTROL
 // =================================
 
-
 void setFan(bool on) {
 
   digitalWrite(RELAY_PIN, on ? RELAY_ON : RELAY_OFF);
 
-  // Always synchronize software state with the relay.
-  fanOn = (digitalRead(RELAY_PIN) == RELAY_ON);
+  // Synchronize software state with the relay.
+  fanOn = getActualFanState();
 
   Serial.print("Actual Fan State: ");
   Serial.println(fanOn ? "ON" : "OFF");
 }
-
 
 
 // =================================
@@ -120,6 +113,8 @@ void setup() {
   Serial.print("Initial Fan Status: ");
   Serial.println(getActualFanState() ? "ON" : "OFF");
 
+  Serial.println("Temperature and humidity thresholds will be received from MQTT.");
+
   Serial.print("Button Status: ");
   Serial.println(buttonText());
 }
@@ -133,19 +128,19 @@ void loop() {
 
   VentTwinMQTT::loop();
 
-  
-
   // ---------------------------------
-  // 1. PUSH BUTTON CONTROL
+  // 1. PHYSICAL SCHEDULE PRIORITY
   // ---------------------------------
 
   const bool scheduleControlsFan =
     VentTwinMQTT::physicalScheduleHasControl();
 
-// Ignore any pending remote command while the schedule is active.
-if (scheduleControlsFan && VentTwinMQTT::remoteCommandReceived()) {
-  VentTwinMQTT::remoteCommandReceived() = false;
-}
+  // Ignore pending remote commands while the schedule is active.
+  if (scheduleControlsFan &&
+      VentTwinMQTT::remoteCommandReceived()) {
+
+    VentTwinMQTT::remoteCommandReceived() = false;
+  }
 
 
   // ---------------------------------
@@ -153,18 +148,13 @@ if (scheduleControlsFan && VentTwinMQTT::remoteCommandReceived()) {
   // ---------------------------------
 
   if (!scheduleControlsFan &&
-    VentTwinMQTT::remoteCommandReceived()) {
+      VentTwinMQTT::remoteCommandReceived()) {
 
-    bool requestedFanState = VentTwinMQTT::remoteFanState();
+    bool requestedFanState =
+      VentTwinMQTT::remoteFanState();
 
     Serial.println();
     Serial.println("REMOTE MQTT COMMAND RECEIVED");
-
-    Serial.print("Current ESP32 Unix Time: ");
-Serial.println((long)time(nullptr));
-
-Serial.print("ESP32 Time Valid: ");
-Serial.println(time(nullptr) >= 1700000000 ? "YES" : "NO");
 
     // Give manual control priority over normal automatic operation.
     manualOverride = true;
@@ -183,6 +173,10 @@ Serial.println(time(nullptr) >= 1700000000 ? "YES" : "NO");
   }
 
 
+  // ---------------------------------
+  // PUSH BUTTON CONTROL
+  // ---------------------------------
+
   int reading = digitalRead(BUTTON_PIN);
 
   if (reading != lastButtonReading) {
@@ -198,15 +192,15 @@ Serial.println(time(nullptr) >= 1700000000 ? "YES" : "NO");
       Serial.print("BUTTON: ");
       Serial.println(buttonText());
 
-      // Detect button press
+      // Detect button press.
       if (stableButtonState == BUTTON_PRESSED_LEVEL &&
-    !scheduleControlsFan) {
+          !scheduleControlsFan) {
 
         manualOverride = true;
 
         if (getActualFanState() && autoFanState) {
 
-          // Turn fan OFF and pause automatic operation
+          // Turn fan OFF and pause automatic operation.
           setFan(false);
 
           resumeTimerActive = true;
@@ -218,7 +212,7 @@ Serial.println(time(nullptr) >= 1700000000 ? "YES" : "NO");
         }
         else {
 
-          // Manual toggle
+          // Manual toggle.
           resumeTimerActive = false;
 
           setFan(!getActualFanState());
@@ -236,19 +230,17 @@ Serial.println(time(nullptr) >= 1700000000 ? "YES" : "NO");
   // 2. 30-SECOND RESUME TIMER
   // ---------------------------------
 
-  if (
-  !scheduleControlsFan &&
-  resumeTimerActive &&
-  millis() - resumeTimerStart >= FAN_RESUME_DELAY_MS
-) {
+  if (!scheduleControlsFan &&
+      resumeTimerActive &&
+      millis() - resumeTimerStart >= FAN_RESUME_DELAY_MS) {
 
     resumeTimerActive = false;
     manualOverride = false;
 
-    if (autoFanState) {
+    if (autoStateInitialized && autoFanState) {
 
       Serial.println(
-        "30 seconds elapsed, condition still active"
+        "30 seconds elapsed, automatic condition is still active."
       );
 
       Serial.println("Automatic Control: Fan ON");
@@ -258,7 +250,7 @@ Serial.println(time(nullptr) >= 1700000000 ? "YES" : "NO");
     else {
 
       Serial.println(
-        "30 seconds elapsed, condition cleared: fan stays OFF"
+        "30 seconds elapsed, fan stays OFF."
       );
 
       setFan(false);
@@ -302,84 +294,167 @@ Serial.println(time(nullptr) >= 1700000000 ? "YES" : "NO");
 
 
       // ---------------------------------
-      // 4. AUTOMATIC CONTROL
+      // 4. AUTOMATIC CONTROL FROM MQTT
       // ---------------------------------
 
-      bool previousAutoState = autoFanState;
+      // Check whether the ESP32 has received
+      // valid temperature and humidity settings.
+      if (!VentTwinMQTT::thresholdsAvailable()) {
 
-      if (
-        temperature > TEMP_ON ||
-        humidity > HUMIDITY_ON
-      ) {
+        Serial.println();
+        Serial.println("AUTOMATIC CONTROL WAITING FOR MQTT SETTINGS");
 
-        autoFanState = true;
+        Serial.println(
+          "No temperature or humidity thresholds received yet."
+        );
+
+        Serial.println(
+          "Please save System Setup in the VenTwin app."
+        );
+
+        // Do not use any default threshold values.
+        // Do not run automatic fan control until
+        // both MQTT thresholds are available.
       }
-      else if (
-        temperature <= TEMP_OFF &&
-        humidity <= HUMIDITY_OFF
-      ) {
 
-        autoFanState = false;
-      }
+      else {
 
-      // First valid sensor reading
-      if (!autoStateInitialized) {
+        // Read the latest thresholds received from MQTT.
+        const float TEMP_ON =
+          VentTwinMQTT::getTemperatureThreshold();
 
-        autoStateInitialized = true;
+        const float HUMIDITY_ON =
+          VentTwinMQTT::getHumidityThreshold();
 
-        if (!manualOverride) {
+        // Read OFF thresholds calculated by MqttCloud.h.
+        const float TEMP_OFF =
+          VentTwinMQTT::getTemperatureOffThreshold();
+
+        const float HUMIDITY_OFF =
+          VentTwinMQTT::getHumidityOffThreshold();
+
+        Serial.println();
+        Serial.println("========== MQTT SYSTEM THRESHOLDS ==========");
+
+        Serial.print("Temperature ON threshold: ");
+        Serial.print(TEMP_ON);
+        Serial.println(" C");
+
+        Serial.print("Humidity ON threshold: ");
+        Serial.print(HUMIDITY_ON);
+        Serial.println(" %");
+
+        Serial.print("Temperature OFF threshold: ");
+        Serial.print(TEMP_OFF);
+        Serial.println(" C");
+
+        Serial.print("Humidity OFF threshold: ");
+        Serial.print(HUMIDITY_OFF);
+        Serial.println(" %");
+
+        Serial.println("=============================================");
+
+
+        bool previousAutoState = autoFanState;
+
+        // FAN ON:
+        // Temperature exceeds its MQTT threshold
+        // OR humidity exceeds its MQTT threshold.
+        if (temperature > TEMP_ON ||
+            humidity > HUMIDITY_ON) {
+
+          autoFanState = true;
+        }
+
+        // FAN OFF:
+        // Both temperature and humidity must fall
+        // to their respective OFF thresholds.
+        else if (temperature <= TEMP_OFF &&
+                 humidity <= HUMIDITY_OFF) {
+
+          autoFanState = false;
+        }
+
+        // Between ON and OFF thresholds:
+        // Keep the previous automatic fan state.
+        // This is hysteresis.
+
+
+        // ---------------------------------
+        // FIRST VALID AUTOMATIC READING
+        // ---------------------------------
+
+        if (!autoStateInitialized) {
+
+          autoStateInitialized = true;
 
           Serial.println(
-            autoFanState
-              ? "Automatic Control: Fan ON"
-              : "Automatic Control: Fan OFF"
+            "First valid MQTT-based automatic evaluation completed."
           );
+
+          if (!manualOverride &&
+              !scheduleControlsFan &&
+              !resumeTimerActive) {
+
+            Serial.println(
+              autoFanState
+                ? "Automatic Control: Fan ON"
+                : "Automatic Control: Fan OFF"
+            );
+
+            setFan(autoFanState);
+          }
+        }
+
+        // ---------------------------------
+        // AUTOMATIC STATE CHANGED
+        // ---------------------------------
+
+        else if (autoFanState != previousAutoState &&
+                 !scheduleControlsFan) {
+
+          Serial.println("MQTT hysteresis threshold crossed!");
+
+          manualOverride = false;
+          resumeTimerActive = false;
+
+          if (autoFanState) {
+
+            Serial.println(
+              "Temperature or humidity exceeded its MQTT ON threshold."
+            );
+
+            Serial.println("Automatic Control: Fan ON");
+          }
+          else {
+
+            Serial.println(
+              "Temperature and humidity reached their MQTT OFF thresholds."
+            );
+
+            Serial.println("Automatic Control: Fan OFF");
+          }
 
           setFan(autoFanState);
         }
-      }
 
-      // Automatic state changed
-      else if (autoFanState != previousAutoState &&
-         !scheduleControlsFan) {
+        // ---------------------------------
+        // NORMAL AUTOMATIC OPERATION
+        // ---------------------------------
 
-        Serial.println("Hysteresis threshold crossed!");
+        else if (!manualOverride &&
+                 !scheduleControlsFan) {
 
-        manualOverride = false;
-        resumeTimerActive = false;
+          if (getActualFanState() != autoFanState) {
 
-        if (autoFanState) {
+            Serial.println(
+              autoFanState
+                ? "Automatic Control: Fan ON"
+                : "Automatic Control: Fan OFF"
+            );
 
-          Serial.println(
-            "Temperature > 30 C or Humidity > 90 %"
-          );
-
-          Serial.println("Automatic Control: Fan ON");
-        }
-        else {
-
-          Serial.println(
-            "Temperature <= 29 C and Humidity <= 85 %"
-          );
-
-          Serial.println("Automatic Control: Fan OFF");
-        }
-
-        setFan(autoFanState);
-      }
-
-      // Normal automatic operation
-      else if (!manualOverride && !scheduleControlsFan) {
-
-        if (getActualFanState() != autoFanState) {
-
-          Serial.println(
-            autoFanState
-              ? "Automatic Control: Fan ON"
-              : "Automatic Control: Fan OFF"
-          );
-
-          setFan(autoFanState);
+            setFan(autoFanState);
+          }
         }
       }
 
@@ -406,6 +481,10 @@ Serial.println(time(nullptr) >= 1700000000 ? "YES" : "NO");
 
         Serial.println("Manual Override: ACTIVE");
       }
+      else if (!VentTwinMQTT::thresholdsAvailable()) {
+
+        Serial.println("Control Mode: WAITING_FOR_SETTINGS");
+      }
       else {
 
         Serial.println("Control Mode: AUTOMATIC");
@@ -420,12 +499,15 @@ Serial.println(time(nullptr) >= 1700000000 ? "YES" : "NO");
       // before publishing telemetry.
       bool actualFanOn = getActualFanState();
 
-      // Keep software state synchronized
+      // Keep software state synchronized.
       fanOn = actualFanOn;
 
       const char* modeText =
         resumeTimerActive ? "PAUSED" :
-        manualOverride ? "MANUAL" : "AUTOMATIC";
+        manualOverride ? "MANUAL" :
+        !VentTwinMQTT::thresholdsAvailable()
+          ? "WAITING_FOR_SETTINGS"
+          : "AUTOMATIC";
 
       Serial.println();
       Serial.println("========== MQTT TELEMETRY ==========");
@@ -445,10 +527,9 @@ Serial.println(time(nullptr) >= 1700000000 ? "YES" : "NO");
     }
   }
 
+
   // =====================================
   // FINAL PHYSICAL SCHEDULE PRIORITY
-  // The active Room 1 schedule has final
-  // authority over the physical fan relay.
   // =====================================
 
   const bool scheduleActiveNow =
@@ -475,7 +556,5 @@ Serial.println(time(nullptr) >= 1700000000 ? "YES" : "NO");
 
     Serial.println("ROOM 1 SCHEDULE: FORCING FAN OFF");
     setFan(false);
-
   }
-
 }
