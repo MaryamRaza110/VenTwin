@@ -2,7 +2,9 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
-import 'system_setup.dart';
+import 'wifi_setup_screen.dart';
+
+// import 'system_setup.dart';
 import 'dashboard_shell.dart';
 
 const Color venTwinNavy = Color(0xFF0E3460);
@@ -110,16 +112,17 @@ class _AccountSetupScreenState extends State<AccountSetupScreen> {
       if (!mounted) return;
 
       // Open System Setup for a new user.
-      Navigator.of(context, rootNavigator: true)
-          .pushAndRemoveUntil(
-        MaterialPageRoute(
-          builder: (_) => SystemSetupScreen(
-            username: username,
-            email: user.email ?? email,
-          ),
-        ),
-        (route) => false,
-      );
+      // Open Wi-Fi Setup after successful account creation.
+Navigator.of(context, rootNavigator: true)
+    .pushAndRemoveUntil(
+  MaterialPageRoute(
+    builder: (_) => WifiSetupScreen(
+      username: username,
+      email: user.email ?? email,
+    ),
+  ),
+  (route) => false,
+);
     } on AuthException catch (e) {
       if (!mounted) return;
       _showMessage(e.message, isError: true);

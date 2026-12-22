@@ -1,6 +1,7 @@
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:mqtt_client/mqtt_client.dart';
@@ -23,20 +24,24 @@ class _RoomsScreenState extends State<RoomsScreen>
     with WidgetsBindingObserver {
   final SupabaseClient supabase = Supabase.instance.client;
 
-  // Separate MQTT connection for Rooms.
+  // --------------------------------------------------
+  // MQTT CONFIGURATION
+  // --------------------------------------------------
+
   static const String broker = 'broker.mqtty.com';
   static const int port = 8883;
+
   late final String clientId =
       'ventwin-rooms-${DateTime.now().millisecondsSinceEpoch}';
 
-  // Use the same MQTTY account as the ESP32.
-  static const String username = 'mq-apfp64grfm';
-  static const String password = 'VenTwin32';
+  // Supply your rotated MQTT credentials using --dart-define.
+  static const String username = 'mq-jbsc2wqydw';
+
+  static const String password = 'VenTwinRooms';
 
   static const String telemetryTopic =
       'venttwin/device01/telemetry';
 
-  // Room 1 schedule is sent to the ESP32 on this topic.
   static const String physicalScheduleTopic =
       'venttwin/device01/physical_schedule';
 
@@ -47,15 +52,29 @@ class _RoomsScreenState extends State<RoomsScreen>
 
   Map<String, dynamic>? _liveTelemetry;
 
+  // --------------------------------------------------
+  // TIMERS AND ROOM DATA
+  // --------------------------------------------------
+
   Timer? _refreshTimer;
+  Timer? _roomDataSyncTimer;
 
   bool _isLoading = true;
   bool _isLoadingRooms = false;
+  bool _isSyncingRoomData = false;
+  bool _initialRoomValuesSeeded = false;
+
   String? _errorMessage;
 
   List<Map<String, dynamic>> _rooms = [];
 
   Map<String, Map<String, dynamic>> _roomSettings = {};
+
+  // Thresholds are loaded from the latest Edit Setup record.
+  double? _setTemperatureThreshold;
+  double? _setHumidityThreshold;
+
+  final math.Random _random = math.Random();
 
   static const Color navy = Color(0xFF0E3460);
   static const Color blue = Color(0xFF2858B8);
@@ -70,7 +89,7 @@ class _RoomsScreenState extends State<RoomsScreen>
     _loadRooms();
     _connectMqtt();
 
-    // Refresh Supabase room information and reconnect MQTT if needed.
+    // Refresh room information every 5 seconds.
     _refreshTimer = Timer.periodic(
       const Duration(seconds: 5),
       (_) {
@@ -81,6 +100,14 @@ class _RoomsScreenState extends State<RoomsScreen>
         }
       },
     );
+
+    // Generate virtual readings, evaluate automatic fan control, and save to Supabase every minute.
+    _roomDataSyncTimer = Timer.periodic(
+      const Duration(minutes: 1),
+      (_) {
+        _syncRoomReadingsToSupabase();
+      },
+    );
   }
 
   // --------------------------------------------------
@@ -89,6 +116,14 @@ class _RoomsScreenState extends State<RoomsScreen>
 
   Future<void> _connectMqtt() async {
     if (_mqttConnecting || _mqttConnected) return;
+
+    if (username.isEmpty || password.isEmpty) {
+      debugPrint(
+        'MQTT credentials are missing. '
+        'Provide MQTT_USERNAME and MQTT_PASSWORD.',
+      );
+      return;
+    }
 
     _mqttConnecting = true;
 
@@ -203,7 +238,7 @@ class _RoomsScreenState extends State<RoomsScreen>
 
       debugPrint('Rooms subscribed to $telemetryTopic');
 
-      // Send the latest saved Room 1 schedule after every MQTT connection.
+      // Publish the latest saved Room 1 schedule.
       await _publishCurrentPhysicalSchedule();
 
       if (mounted) {
@@ -225,7 +260,7 @@ class _RoomsScreenState extends State<RoomsScreen>
   }
 
   // --------------------------------------------------
-  // GET LATEST CONFIGURED ROOMS FROM EDIT SETUP
+  // GET CONFIGURED ROOM NAMES FROM EDIT SETUP
   // --------------------------------------------------
 
   Future<List<String>> _loadConfiguredRoomNames(
@@ -263,11 +298,10 @@ class _RoomsScreenState extends State<RoomsScreen>
   }
 
   // --------------------------------------------------
-  // LOAD ROOMS AND SETTINGS FROM SUPABASE
+  // LOAD ROOMS FROM VENTWIN_ROOMS
   // --------------------------------------------------
 
   Future<void> _loadRooms() async {
-    // Prevent multiple simultaneous refresh requests.
     if (_isLoadingRooms) return;
 
     _isLoadingRooms = true;
@@ -286,33 +320,50 @@ class _RoomsScreenState extends State<RoomsScreen>
         return;
       }
 
-      // 1. Get the latest room names saved in Edit Setup.
-      final configuredRoomNames =
-          await _loadConfiguredRoomNames(user.id);
+      // 1. Read the same thresholds saved by System Setup.
+      // These are the values also published to the physical ESP32.
+      final setupResponse = await supabase
+          .from('Edit Setup')
+          .select('set_temperature, set_humidity')
+          .eq('user_id', user.id)
+          .order('created_at', ascending: false)
+          .limit(1)
+          .maybeSingle();
 
-      // 2. Get existing telemetry for this user.
-      final telemetryResponse = await supabase
-          .from('ventwin_telemetry')
+      _setTemperatureThreshold =
+          _toNullableDouble(setupResponse?['set_temperature']);
+      _setHumidityThreshold =
+          _toNullableDouble(setupResponse?['set_humidity']);
+
+      debugPrint(
+        'Virtual room thresholds loaded: temperature=$_setTemperatureThreshold, '
+        'humidity=$_setHumidityThreshold',
+      );
+
+      // 2. Load the user's rooms directly from ventwin_rooms.
+      final roomsResponse = await supabase
+          .from('ventwin_rooms')
           .select()
-          .eq('user_email', user.email ?? '')
-          .order('recorded_at', ascending: false);
+          .eq('user_id', user.id)
+          .order('id', ascending: true);
 
-      // Keep only the latest telemetry record for each room.
-      final Map<String, Map<String, dynamic>> latestRooms = {};
+      final List<Map<String, dynamic>> updatedRooms = [];
 
-      for (final item in telemetryResponse) {
-        final roomName =
-            item['room_name']?.toString().trim() ?? '';
+      for (final item in roomsResponse) {
+        final room = Map<String, dynamic>.from(item);
 
-        if (roomName.isEmpty) continue;
-
-        latestRooms.putIfAbsent(
-          roomName,
-          () => Map<String, dynamic>.from(item),
-        );
+        updatedRooms.add({
+          ...room,
+          'room_name': room['room_name'] ?? 'Room',
+          'temperature': room['current_temperature'],
+          'humidity': room['current_humidity'],
+          'fan': room['room_fan_status'],
+          'button': 'RELEASED',
+          'mode': 'AUTO',
+        });
       }
 
-      // 3. Get saved room names and schedules.
+      // 3. Load saved room names, schedules and display names.
       final settingsResponse = await supabase
           .from('ventwin_room_settings')
           .select()
@@ -330,51 +381,33 @@ class _RoomsScreenState extends State<RoomsScreen>
         }
       }
 
-      // 4. Build the final room list using Edit Setup.
-      //
-      // Every configured room is included, even when no
-      // telemetry record exists for that room.
-      final List<Map<String, dynamic>> updatedRooms = [];
-
-      for (final roomName in configuredRoomNames) {
-        final telemetry = latestRooms[roomName];
-
-        updatedRooms.add({
-          ...?telemetry,
-          'room_name': roomName,
-          'temperature': telemetry?['temperature'],
-          'humidity': telemetry?['humidity'],
-          'fan': telemetry?['fan'] ?? 'OFF',
-          'button': telemetry?['button'] ?? 'RELEASED',
-          'mode': telemetry?['mode'] ?? 'AUTO',
-        });
-      }
-
-      // If the user has no Edit Setup record yet,
-      // temporarily fall back to rooms found in telemetry.
-      final finalRooms = configuredRoomNames.isEmpty &&
-              latestRooms.isNotEmpty
-          ? latestRooms.values.toList()
-          : updatedRooms;
-
       if (!mounted) return;
 
       setState(() {
-        _rooms = finalRooms;
+        _rooms = updatedRooms;
         _roomSettings = settings;
         _isLoading = false;
         _errorMessage = null;
       });
 
       debugPrint(
-        'Rooms loaded successfully: ${_rooms.length}',
+        'Rooms loaded from ventwin_rooms: ${_rooms.length}',
       );
 
       for (final room in _rooms) {
         debugPrint(
           'Room: ${room['room_name']} | '
+          'Temperature: ${room['temperature']} | '
+          'Humidity: ${room['humidity']} | '
           'Fan: ${room['fan']}',
         );
+      }
+
+      // Seed virtual room readings once when rooms first load.
+      if (!_initialRoomValuesSeeded && updatedRooms.isNotEmpty) {
+        _initialRoomValuesSeeded = true;
+
+        unawaited(_syncRoomReadingsToSupabase());
       }
     } catch (e) {
       debugPrint('Rooms loading error: $e');
@@ -391,7 +424,218 @@ class _RoomsScreenState extends State<RoomsScreen>
   }
 
   // --------------------------------------------------
-  // PUBLISH ROOM 1 SCHEDULE TO THE ESP32
+  // TELEMETRY CONVERSION HELPERS
+  // --------------------------------------------------
+
+  double? _toNullableDouble(dynamic value) {
+    if (value == null) return null;
+
+    if (value is num) {
+      return value.toDouble();
+    }
+
+    return double.tryParse(value.toString());
+  }
+
+  double _toDouble(dynamic value) {
+    return _toNullableDouble(value) ?? 0;
+  }
+
+  bool _isFanOn(dynamic value) {
+    if (value is bool) return value;
+
+    if (value is num) return value != 0;
+
+    final text = value?.toString().trim().toUpperCase();
+
+    return text == 'ON' ||
+        text == 'TRUE' ||
+        text == '1';
+  }
+
+  String? _physicalFanStatus() {
+    if (_liveTelemetry == null) return null;
+
+    final value = _liveTelemetry!['fan'] ??
+        _liveTelemetry!['fan_status'];
+
+    if (value == null) return null;
+
+    return _isFanOn(value) ? 'ON' : 'OFF';
+  }
+
+  // --------------------------------------------------
+  // GENERATE VIRTUAL ROOM VALUES
+  // --------------------------------------------------
+
+  double _generateVirtualTemperature() {
+    // Random temperature between 18 and 28 degrees Celsius.
+    return 18 + _random.nextDouble() * 10;
+  }
+
+  double _generateVirtualHumidity() {
+    // Random humidity between 35 and 75 percent.
+    return 35 + _random.nextDouble() * 40;
+  }
+
+  // --------------------------------------------------
+  // AUTOMATIC VIRTUAL FAN CONTROL
+  // --------------------------------------------------
+
+  String _calculateVirtualFanStatus({
+    required double temperature,
+    required double humidity,
+    required bool previousFanOn,
+  }) {
+    final temperatureThreshold = _setTemperatureThreshold;
+    final humidityThreshold = _setHumidityThreshold;
+
+    // Each configured threshold works independently for turning ON.
+    final temperatureExceeded = temperatureThreshold != null &&
+        temperature >= temperatureThreshold;
+    final humidityExceeded = humidityThreshold != null &&
+        humidity >= humidityThreshold;
+
+    if (temperatureExceeded || humidityExceeded) {
+      return 'ON';
+    }
+
+    // Use hysteresis to prevent rapid ON/OFF switching. A threshold
+    // that was not configured does not block the other threshold.
+    final temperatureSafe = temperatureThreshold == null ||
+        temperature <= temperatureThreshold - 1;
+    final humiditySafe = humidityThreshold == null ||
+        humidity <= humidityThreshold - 5;
+
+    if (temperatureSafe && humiditySafe) {
+      return 'OFF';
+    }
+
+    return previousFanOn ? 'ON' : 'OFF';
+  }
+
+  // --------------------------------------------------
+  // SAVE ROOM READINGS TO SUPABASE
+  // --------------------------------------------------
+
+  Future<void> _syncRoomReadingsToSupabase() async {
+    if (_isSyncingRoomData || _rooms.isEmpty) return;
+
+    final user = supabase.auth.currentUser;
+
+    if (user == null) return;
+
+    _isSyncingRoomData = true;
+
+    try {
+      for (int index = 0; index < _rooms.length; index++) {
+        if (!mounted) return;
+
+        final room = _rooms[index];
+
+        final roomId = room['id'];
+
+        if (roomId == null) {
+          debugPrint(
+            'Room ${room['room_name']} has no database ID. '
+            'Skipping update.',
+          );
+          continue;
+        }
+
+        double? temperature;
+        double? humidity;
+        String? fanStatus;
+
+        if (index == 0) {
+          // Physical Room 1 receives real ESP32 MQTT readings.
+          if (_liveTelemetry == null) {
+            debugPrint(
+              'Physical room: Waiting for MQTT telemetry.',
+            );
+            continue;
+          }
+
+          temperature = _toNullableDouble(
+            _liveTelemetry!['temperature'],
+          );
+
+          humidity = _toNullableDouble(
+            _liveTelemetry!['humidity'],
+          );
+
+          fanStatus = _physicalFanStatus();
+
+          // Do not save incomplete physical readings.
+          if (temperature == null ||
+              humidity == null ||
+              fanStatus == null) {
+            debugPrint(
+              'Physical room: Temperature, humidity or fan '
+              'telemetry is missing. Skipping update.',
+            );
+            continue;
+          }
+        } else {
+          // Virtual rooms receive generated readings and use the same
+          // thresholds configured in System Setup.
+          temperature = _generateVirtualTemperature();
+          humidity = _generateVirtualHumidity();
+
+          final previousFanOn = _isFanOn(
+            room['fan'] ?? room['room_fan_status'],
+          );
+
+          fanStatus = _calculateVirtualFanStatus(
+            temperature: temperature,
+            humidity: humidity,
+            previousFanOn: previousFanOn,
+          );
+        }
+
+        final updateData = {
+          'current_temperature': temperature,
+          'current_humidity': humidity,
+          'room_fan_status': fanStatus,
+        };
+
+        await supabase
+            .from('ventwin_rooms')
+            .update(updateData)
+            .eq('id', roomId)
+            .eq('user_id', user.id);
+
+        // Update local values with the exact values saved.
+        _rooms[index] = {
+          ..._rooms[index],
+          'temperature': temperature,
+          'humidity': humidity,
+          'fan': fanStatus,
+          'current_temperature': temperature,
+          'current_humidity': humidity,
+          'room_fan_status': fanStatus,
+        };
+
+        debugPrint(
+          'Room saved: ${room['room_name']} | '
+          'Temperature: ${temperature.toStringAsFixed(1)} | '
+          'Humidity: ${humidity.toStringAsFixed(1)} | '
+          'Fan: ${fanStatus ?? 'NULL'}',
+        );
+      }
+
+      if (mounted) {
+        setState(() {});
+      }
+    } catch (e) {
+      debugPrint('Room readings Supabase update error: $e');
+    } finally {
+      _isSyncingRoomData = false;
+    }
+  }
+
+  // --------------------------------------------------
+  // PUBLISH ROOM 1 SCHEDULE TO ESP32
   // --------------------------------------------------
 
   Future<void> _publishPhysicalSchedule({
@@ -405,7 +649,8 @@ class _RoomsScreenState extends State<RoomsScreen>
 
     if (!_mqttConnected ||
         client == null ||
-        client.connectionStatus?.state != MqttConnectionState.connected) {
+        client.connectionStatus?.state !=
+            MqttConnectionState.connected) {
       debugPrint(
         'Room 1 schedule is saved in Supabase. '
         'MQTT is offline; it will be published after reconnection.',
@@ -421,7 +666,8 @@ class _RoomsScreenState extends State<RoomsScreen>
       'stop_time': stopTime,
     });
 
-    final builder = MqttClientPayloadBuilder()..addString(payload);
+    final builder = MqttClientPayloadBuilder()
+      ..addString(payload);
 
     client.publishMessage(
       physicalScheduleTopic,
@@ -436,9 +682,11 @@ class _RoomsScreenState extends State<RoomsScreen>
   Future<void> _publishCurrentPhysicalSchedule() async {
     try {
       final user = supabase.auth.currentUser;
+
       if (user == null) return;
 
       final roomNames = await _loadConfiguredRoomNames(user.id);
+
       if (roomNames.isEmpty) {
         await _publishPhysicalSchedule(enabled: false);
         return;
@@ -448,7 +696,9 @@ class _RoomsScreenState extends State<RoomsScreen>
 
       final saved = await supabase
           .from('ventwin_room_settings')
-          .select('room_name, schedule_date, start_time, stop_time')
+          .select(
+            'room_name, schedule_date, start_time, stop_time',
+          )
           .eq('user_id', user.id)
           .eq('original_room_name', roomOneName)
           .maybeSingle();
@@ -469,10 +719,13 @@ class _RoomsScreenState extends State<RoomsScreen>
         scheduleDate: enabled ? date : null,
         startTime: enabled ? start : null,
         stopTime: enabled ? stop : null,
-        roomName: saved?['room_name']?.toString() ?? roomOneName,
+        roomName: saved?['room_name']?.toString() ??
+            roomOneName,
       );
     } catch (e) {
-      debugPrint('Could not publish saved Room 1 schedule: $e');
+      debugPrint(
+        'Could not publish saved Room 1 schedule: $e',
+      );
     }
   }
 
@@ -526,8 +779,10 @@ class _RoomsScreenState extends State<RoomsScreen>
 
     await _loadRooms();
 
-    // Only the first configured room is connected to the physical ESP32 fan.
-    final configuredRoomNames = await _loadConfiguredRoomNames(user.id);
+    // Only the first configured room uses the physical ESP32 fan.
+    final configuredRoomNames =
+        await _loadConfiguredRoomNames(user.id);
+
     if (configuredRoomNames.isNotEmpty &&
         configuredRoomNames.first == originalRoomName) {
       await _publishCurrentPhysicalSchedule();
@@ -544,8 +799,7 @@ class _RoomsScreenState extends State<RoomsScreen>
     final originalRoomName =
         room['room_name']?.toString() ?? 'Room';
 
-    final existing =
-        _roomSettings[originalRoomName] ?? {};
+    final existing = _roomSettings[originalRoomName] ?? {};
 
     final nameController = TextEditingController(
       text: existing['room_name']?.toString() ??
@@ -712,7 +966,9 @@ class _RoomsScreenState extends State<RoomsScreen>
                     if (newName.isEmpty) {
                       ScaffoldMessenger.of(context).showSnackBar(
                         const SnackBar(
-                          content: Text('Please enter a room name.'),
+                          content: Text(
+                            'Please enter a room name.',
+                          ),
                         ),
                       );
                       return;
@@ -860,29 +1116,12 @@ class _RoomsScreenState extends State<RoomsScreen>
   }
 
   // --------------------------------------------------
-  // TELEMETRY HELPERS
+  // ROOM DISPLAY HELPERS
   // --------------------------------------------------
 
-  double _toDouble(dynamic value) {
-    if (value is num) return value.toDouble();
-
-    return double.tryParse(value?.toString() ?? '') ?? 0;
-  }
-
-  bool _isFanOn(dynamic value) {
-    if (value is bool) return value;
-
-    if (value is num) return value != 0;
-
-    final text = value?.toString().trim().toUpperCase();
-
-    return text == 'ON' ||
-        text == 'TRUE' ||
-        text == '1';
-  }
-
   String _displayRoomName(Map<String, dynamic> room) {
-    final original = room['room_name']?.toString() ?? 'Room';
+    final original =
+        room['room_name']?.toString() ?? 'Room';
 
     return _roomSettings[original]?['room_name']?.toString() ??
         original;
@@ -970,7 +1209,8 @@ class _RoomsScreenState extends State<RoomsScreen>
                                 onPressed: () {
                                   _loadRooms();
 
-                                  if (!_mqttConnected) {
+                                  if (!_mqttConnected &&
+                                      !_mqttConnecting) {
                                     _connectMqtt();
                                   }
                                 },
@@ -1065,6 +1305,10 @@ class _RoomsScreenState extends State<RoomsScreen>
     );
   }
 
+  // --------------------------------------------------
+  // ROOM CARD
+  // --------------------------------------------------
+
   Widget _buildRoomCard(
     Map<String, dynamic> room,
     int index,
@@ -1074,22 +1318,34 @@ class _RoomsScreenState extends State<RoomsScreen>
 
     final isPhysicalRoom = index == 0;
 
-    // First room follows live ESP32 MQTT telemetry.
-    // Other rooms use their latest Supabase telemetry.
-    final telemetry = isPhysicalRoom &&
-            _liveTelemetry != null
-        ? _liveTelemetry!
+    // First room uses live ESP32 readings.
+    // Other rooms use the values saved in Supabase.
+    final telemetry = isPhysicalRoom
+        ? {
+            ...room,
+            if (_liveTelemetry?['temperature'] != null)
+              'temperature': _liveTelemetry!['temperature'],
+            if (_liveTelemetry?['humidity'] != null)
+              'humidity': _liveTelemetry!['humidity'],
+            if (_liveTelemetry?['fan'] != null)
+              'fan': _liveTelemetry!['fan'],
+            if (_liveTelemetry?['fan_status'] != null &&
+                _liveTelemetry?['fan'] == null)
+              'fan': _liveTelemetry!['fan_status'],
+          }
         : room;
 
     final temperatureValue = telemetry['temperature'];
     final humidityValue = telemetry['humidity'];
+    final fanValue = telemetry['fan'];
 
     final hasTemperature = temperatureValue != null;
     final hasHumidity = humidityValue != null;
+    final hasFanStatus = fanValue != null;
 
     final temperature = _toDouble(temperatureValue);
     final humidity = _toDouble(humidityValue);
-    final fanOn = _isFanOn(telemetry['fan']);
+    final fanOn = _isFanOn(fanValue);
 
     final roomName = _displayRoomName(room);
 
@@ -1166,15 +1422,21 @@ class _RoomsScreenState extends State<RoomsScreen>
                 vertical: 4,
               ),
               decoration: BoxDecoration(
-                color: fanOn
-                    ? const Color(0xFFDFF3E3)
-                    : const Color(0xFFE2E8F0),
+                color: !hasFanStatus
+                    ? const Color(0xFFE2E8F0)
+                    : fanOn
+                        ? const Color(0xFFDFF3E3)
+                        : const Color(0xFFE2E8F0),
                 borderRadius: BorderRadius.circular(20),
               ),
               child: Text(
-                fanOn ? 'FAN ON' : 'FAN OFF',
+                !hasFanStatus
+                    ? 'FAN --'
+                    : fanOn
+                        ? 'FAN ON'
+                        : 'FAN OFF',
                 style: TextStyle(
-                  color: fanOn
+                  color: fanOn && hasFanStatus
                       ? const Color(0xFF158A3E)
                       : const Color(0xFF64748B),
                   fontSize: 10,
@@ -1251,11 +1513,16 @@ class _RoomsScreenState extends State<RoomsScreen>
     );
   }
 
+  // --------------------------------------------------
+  // DISPOSE
+  // --------------------------------------------------
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
 
     _refreshTimer?.cancel();
+    _roomDataSyncTimer?.cancel();
 
     _mqttClient?.disconnect();
 

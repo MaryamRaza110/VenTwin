@@ -3,9 +3,10 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:ventwin_app/edit_setup.dart';
 
-import 'after_logout.dart';
-import 'edit_setup.dart';
+// import 'after_logout.dart';
+import 'account_setup.dart';
 
 class ProfileScreen extends StatefulWidget {
   const ProfileScreen({
@@ -226,7 +227,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
       Navigator.pushAndRemoveUntil(
         context,
         MaterialPageRoute(
-          builder: (_) => const AfterLogoutSetupScreen(),
+          builder: (_) => const AccountSetupScreen(),
         ),
         (route) => false,
       );

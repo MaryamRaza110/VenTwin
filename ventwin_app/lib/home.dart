@@ -1,11 +1,11 @@
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
-import 'account_setup.dart';
 import 'mqtt_service.dart';
 
 class VenTwinDashboardScreen extends StatefulWidget {
@@ -33,9 +33,11 @@ class _VenTwinDashboardScreenState
 
   bool _isConnected = false;
   bool _isConnecting = false;
+  bool _isLoadingRooms = false;
+  bool _isSimulating = false;
+
   bool _realFanOn = false;
   bool? _requestedFanState;
-  bool _isSavingTelemetry = false;
 
   double _realTemperature = 0;
   double _realHumidity = 0;
@@ -46,24 +48,33 @@ class _VenTwinDashboardScreenState
   Map<String, dynamic>? _latestRealTelemetry;
   DateTime? _lastRealSensorUpdate;
 
+  List<Map<String, dynamic>> _roomRecords = [];
   List<String> _roomNames = ['Room 1'];
 
-  // Keeps the original room names for matching room settings.
-  List<String> _originalRoomNames = ['Room 1'];
-
-  List<double> _virtualTemperatures = [24.0];
-  List<double> _virtualHumidities = [50.0];
+  List<double> _virtualTemperatures = [0.0];
+  List<double> _virtualHumidities = [0.0];
   List<bool> _virtualFanStates = [false];
 
   int _currentRoomIndex = 0;
   bool _roomsLoading = true;
 
+  // Thresholds are loaded from the latest Edit Setup record.
+  double? _temperatureThreshold;
+  double? _humidityThreshold;
+
+  String? _currentUserId;
+  String? _currentUserEmail;
+
   StreamSubscription<Map<String, dynamic>>? _telemetrySubscription;
 
   Timer? _mqttRetryTimer;
   Timer? _realSensorTimer;
-  Timer? _virtualRoomTimer;
-  Timer? _supabaseSaveTimer;
+  Timer? _roomRefreshTimer;
+  Timer? _roomDebounceTimer;
+  Timer? _virtualSimulationTimer;
+
+  RealtimeChannel? _roomsChannel;
+  RealtimeChannel? _editSetupChannel;
 
   late final AnimationController _fanController;
 
@@ -71,16 +82,31 @@ class _VenTwinDashboardScreenState
 
   bool get _currentFanOn {
     if (_isRealRoom) return _realFanOn;
+
+    if (_currentRoomIndex >= _virtualFanStates.length) {
+      return false;
+    }
+
     return _virtualFanStates[_currentRoomIndex];
   }
 
   double get _currentTemperature {
     if (_isRealRoom) return _realTemperature;
+
+    if (_currentRoomIndex >= _virtualTemperatures.length) {
+      return 0;
+    }
+
     return _virtualTemperatures[_currentRoomIndex];
   }
 
   double get _currentHumidity {
     if (_isRealRoom) return _realHumidity;
+
+    if (_currentRoomIndex >= _virtualHumidities.length) {
+      return 0;
+    }
+
     return _virtualHumidities[_currentRoomIndex];
   }
 
@@ -93,9 +119,11 @@ class _VenTwinDashboardScreenState
       duration: const Duration(milliseconds: 1400),
     );
 
-    _telemetrySubscription = _mqtt.dataStream.listen(_handleTelemetry);
+    _telemetrySubscription =
+        _mqtt.dataStream.listen(_handleTelemetry);
 
     _loadRooms();
+    _startRoomRealtimeUpdates();
     _connectMqtt();
 
     _mqttRetryTimer = Timer.periodic(
@@ -107,34 +135,186 @@ class _VenTwinDashboardScreenState
           _connectMqtt();
         } else if (_mqtt.isConnected && !_isConnected) {
           setState(() => _isConnected = true);
+        } else if (!_mqtt.isConnected && _isConnected) {
+          setState(() => _isConnected = false);
         }
       },
     );
 
-    // Refresh the physical room's displayed sensor readings.
     _realSensorTimer = Timer.periodic(
       const Duration(seconds: 10),
       (_) => _applyLatestRealSensorData(),
     );
 
-    // Update virtual room readings every minute.
-    _virtualRoomTimer = Timer.periodic(
-      const Duration(seconds: 10),
-      (_) => _updateVirtualRooms(),
+    // Backup room refresh.
+    _roomRefreshTimer = Timer.periodic(
+      const Duration(seconds: 5),
+      (_) => _loadRooms(showLoader: false),
     );
 
-    // Save room telemetry every minute.
-    _supabaseSaveTimer = Timer.periodic(
-      const Duration(minutes: 10),
-      (_) => _saveAllRoomsToSupabase(),
+    // Update virtual sensor readings and automatic fan status
+    // every 30 seconds.
+    _virtualSimulationTimer = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => _runVirtualRoomSimulation(),
     );
   }
 
   // =====================================================
-  // LOAD ROOM NAMES FROM SUPABASE
+  // RANDOM SENSOR VALUES FOR VIRTUAL ROOMS
   // =====================================================
 
-  Future<void> _loadRooms() async {
+  double _randomTemperature() {
+    // Random temperature between 18.0 and 34.0 Celsius.
+    return 18.0 + _random.nextDouble() * 16.0;
+  }
+
+  double _randomHumidity() {
+    // Random humidity between 35% and 90%.
+    return 35.0 + _random.nextDouble() * 55.0;
+  }
+
+  // =====================================================
+  // AUTOMATIC FAN LOGIC FOR VIRTUAL ROOMS
+  // =====================================================
+
+  bool _calculateVirtualFanState({
+    required double temperature,
+    required double humidity,
+    required bool previousFanState,
+  }) {
+    final tempThreshold = _temperatureThreshold;
+    final humidityThreshold = _humidityThreshold;
+
+    // Turn ON when either configured threshold is reached.
+    // Each threshold works independently.
+    final temperatureReached =
+        tempThreshold != null && temperature >= tempThreshold;
+    final humidityReached =
+        humidityThreshold != null && humidity >= humidityThreshold;
+
+    if (temperatureReached || humidityReached) {
+      return true;
+    }
+
+    // Turn OFF only after every configured measurement has
+    // fallen below its hysteresis OFF threshold.
+    final temperatureBelowOff = tempThreshold == null ||
+        temperature <= tempThreshold - 1.0;
+    final humidityBelowOff = humidityThreshold == null ||
+        humidity <= humidityThreshold - 5.0;
+
+    final hasAtLeastOneThreshold =
+        tempThreshold != null || humidityThreshold != null;
+
+    if (hasAtLeastOneThreshold &&
+        temperatureBelowOff &&
+        humidityBelowOff) {
+      return false;
+    }
+
+    // Between ON and OFF thresholds, retain the previous state.
+    return previousFanState;
+  }
+
+  // =====================================================
+  // LOAD USER SETTINGS FROM LATEST EDIT SETUP
+  // =====================================================
+
+  Future<Map<String, dynamic>?> _loadLatestEditSetup(
+    SupabaseClient supabase,
+    User user,
+  ) async {
+    final response = await supabase
+        .from('Edit Setup')
+        .select(
+          'user_id, user_email, number_of_rooms, room_names, '
+          'set_temperature, set_humidity, created_at',
+        )
+        .eq('user_id', user.id)
+        .order('created_at', ascending: false)
+        .limit(1);
+
+    if (response.isEmpty) return null;
+
+    final setup = Map<String, dynamic>.from(response.first);
+
+    _temperatureThreshold =
+        _toDouble(setup['set_temperature']);
+
+    _humidityThreshold =
+        _toDouble(setup['set_humidity']);
+
+    _currentUserId = user.id;
+
+    _currentUserEmail =
+        setup['user_email']?.toString().trim().isNotEmpty == true
+            ? setup['user_email'].toString().trim()
+            : (user.email ?? widget.email);
+
+    debugPrint('Latest Edit Setup: $setup');
+    debugPrint(
+      'Temperature threshold: $_temperatureThreshold',
+    );
+    debugPrint(
+      'Humidity threshold: $_humidityThreshold',
+    );
+
+    return setup;
+  }
+
+  // =====================================================
+  // GET ROOM NAMES FROM EDIT SETUP
+  // =====================================================
+
+  List<String> _extractRoomNames(dynamic rawRoomNames) {
+    dynamic value = rawRoomNames;
+
+    if (value is String) {
+      try {
+        value = jsonDecode(value);
+      } catch (e) {
+        debugPrint('Could not decode room_names: $e');
+      }
+    }
+
+    final List<String> names = [];
+
+    if (value is List) {
+      for (final item in value) {
+        final name = item.toString().trim();
+
+        if (name.isNotEmpty &&
+            !names.any(
+              (existing) =>
+                  existing.toLowerCase() == name.toLowerCase(),
+            )) {
+          names.add(name);
+        }
+      }
+    }
+
+    return names;
+  }
+
+  // =====================================================
+  // LOAD ROOMS AND CREATE MISSING DATABASE RECORDS
+  //
+  // PRIORITY 1: ventwin_rooms
+  // PRIORITY 2: Edit Setup room_names
+  // =====================================================
+
+  Future<void> _loadRooms({
+    bool showLoader = true,
+  }) async {
+    if (_isLoadingRooms) return;
+
+    _isLoadingRooms = true;
+
+    if (showLoader && mounted) {
+      setState(() => _roomsLoading = true);
+    }
+
     try {
       final supabase = Supabase.instance.client;
       final user = supabase.auth.currentUser;
@@ -144,181 +324,459 @@ class _VenTwinDashboardScreenState
         return;
       }
 
+      String? previousRoomName;
+
+      if (_currentRoomIndex >= 0 &&
+          _currentRoomIndex < _roomNames.length) {
+        previousRoomName = _roomNames[_currentRoomIndex];
+      }
+
+      // Load latest Edit Setup settings first so that
+      // thresholds are available when new rooms are created.
+      Map<String, dynamic>? setup;
+
+      try {
+        setup = await _loadLatestEditSetup(supabase, user);
+      } catch (e) {
+        debugPrint('Error loading Edit Setup: $e');
+      }
+
       // -------------------------------------------------
-      // STEP 1: GET ORIGINAL SYSTEM DATA
+      // 1. LOAD EXISTING ventwin_rooms RECORDS
       // -------------------------------------------------
 
-      final systemData = await supabase
-          .from('VenTwin System Data')
-          .select('room_names, number_of_rooms, created_at')
+      final response = await supabase
+          .from('ventwin_rooms')
+          .select(
+            'id, user_id, user_email, room_name, '
+            'current_temperature, current_humidity, '
+            'room_fan_status, created_at',
+          )
           .eq('user_id', user.id)
-          .order('created_at', ascending: false)
-          .limit(1)
-          .maybeSingle();
+          .order('id', ascending: true);
+
+      List<Map<String, dynamic>> records =
+          List<Map<String, dynamic>>.from(response);
 
       // -------------------------------------------------
-      // STEP 2: GET THE LATEST EDIT SETUP DATA
+      // 2. GET ROOM NAMES FROM EDIT SETUP
       // -------------------------------------------------
 
-      final editSetup = await supabase
-          .from('Edit Setup')
-          .select('room_names, number_of_rooms, created_at')
+      final editRoomNames = setup == null
+          ? <String>[]
+          : _extractRoomNames(setup['room_names']);
+
+      final existingNames = records
+          .map(
+            (room) => (room['room_name'] ?? '')
+                .toString()
+                .trim()
+                .toLowerCase(),
+          )
+          .where((name) => name.isNotEmpty)
+          .toSet();
+
+      // -------------------------------------------------
+      // 3. INSERT MISSING ROOMS INTO ventwin_rooms
+      // -------------------------------------------------
+
+      for (final roomName in editRoomNames) {
+        final normalizedName = roomName.toLowerCase().trim();
+
+        if (existingNames.contains(normalizedName)) {
+          continue;
+        }
+
+        final temperature = _randomTemperature();
+        final humidity = _randomHumidity();
+
+        final initialFanState = _calculateVirtualFanState(
+          temperature: temperature,
+          humidity: humidity,
+          previousFanState: false,
+        );
+
+        final newRoom = {
+          'user_id': user.id,
+          'user_email': _currentUserEmail ?? widget.email,
+          'room_name': roomName,
+          'current_temperature': temperature,
+          'current_humidity': humidity,
+          'room_fan_status': initialFanState ? 'ON' : 'OFF',
+        };
+
+        try {
+          await supabase
+              .from('ventwin_rooms')
+              .insert(newRoom);
+
+          existingNames.add(normalizedName);
+
+          debugPrint(
+            'New room inserted into ventwin_rooms: $newRoom',
+          );
+        } catch (e) {
+          debugPrint(
+            'Could not insert room $roomName: $e',
+          );
+        }
+      }
+
+      // -------------------------------------------------
+      // 4. READ ventwin_rooms AGAIN AFTER INSERTION
+      // -------------------------------------------------
+
+      final refreshedResponse = await supabase
+          .from('ventwin_rooms')
+          .select(
+            'id, user_id, user_email, room_name, '
+            'current_temperature, current_humidity, '
+            'room_fan_status, created_at',
+          )
           .eq('user_id', user.id)
-          .order('created_at', ascending: false)
-          .limit(1)
-          .maybeSingle();
+          .order('id', ascending: true);
+
+      records = List<Map<String, dynamic>>.from(
+        refreshedResponse,
+      );
 
       // -------------------------------------------------
-      // STEP 3: CHOOSE THE LATEST CONFIGURATION
+      // 5. BUILD DASHBOARD ROOM DATA
       // -------------------------------------------------
 
-      Map<String, dynamic>? selectedSetup = systemData;
+      final List<String> names = [];
+      final List<double> temperatures = [];
+      final List<double> humidities = [];
+      final List<bool> fanStates = [];
 
-      if (editSetup != null) {
-        if (systemData == null) {
-          // No original setup exists, so use Edit Setup.
-          selectedSetup = editSetup;
-        } else {
-          // Use Edit Setup if its record is newer.
-          final systemDate = DateTime.tryParse(
-            systemData['created_at']?.toString() ?? '',
+      for (int i = 0; i < records.length; i++) {
+        final room = records[i];
+
+        final roomName =
+            room['room_name']?.toString().trim() ?? '';
+
+        names.add(
+          roomName.isEmpty ? 'Room ${names.length + 1}' : roomName,
+        );
+
+        double temperature =
+            _toDouble(room['current_temperature']) ?? 0.0;
+        double humidity =
+            _toDouble(room['current_humidity']) ?? 0.0;
+
+        final fanStatus =
+            room['room_fan_status']
+                ?.toString()
+                .trim()
+                .toUpperCase();
+
+        bool fanOn = fanStatus == 'ON';
+
+        // Room index 0 is the physical ESP32 room.
+        // Never simulate or overwrite its sensor/fan values.
+        if (i > 0) {
+          final readingsWereMissing =
+              room['current_temperature'] == null ||
+              room['current_humidity'] == null;
+
+          if (readingsWereMissing) {
+            temperature = _randomTemperature();
+            humidity = _randomHumidity();
+          }
+
+          final evaluatedFanOn = _calculateVirtualFanState(
+            temperature: temperature,
+            humidity: humidity,
+            previousFanState: fanOn,
           );
 
-          final editDate = DateTime.tryParse(
-            editSetup['created_at']?.toString() ?? '',
-          );
+          final evaluatedStatus = evaluatedFanOn ? 'ON' : 'OFF';
+          final savedStatus = fanOn ? 'ON' : 'OFF';
 
-          if (editDate != null &&
-              (systemDate == null || editDate.isAfter(systemDate))) {
-            selectedSetup = editSetup;
+          // Persist immediately when readings were initialized or
+          // when the saved fan status does not match the threshold.
+          if (readingsWereMissing || evaluatedStatus != savedStatus) {
+            final roomId = room['id'];
+
+            if (roomId != null) {
+              try {
+                await supabase
+                    .from('ventwin_rooms')
+                    .update({
+                      'user_email': _currentUserEmail ?? widget.email,
+                      'current_temperature': temperature,
+                      'current_humidity': humidity,
+                      'room_fan_status': evaluatedStatus,
+                    })
+                    .eq('id', roomId)
+                    .eq('user_id', user.id);
+
+                room['current_temperature'] = temperature;
+                room['current_humidity'] = humidity;
+                room['room_fan_status'] = evaluatedStatus;
+                fanOn = evaluatedFanOn;
+
+                debugPrint(
+                  'Loaded virtual room ${names.last}: '
+                  'temperature=$temperature, humidity=$humidity, '
+                  'threshold=$_temperatureThreshold, '
+                  'fan=$evaluatedStatus saved to Supabase.',
+                );
+              } catch (e) {
+                debugPrint(
+                  'Could not save automatic fan status for '
+                  '${names.last}: $e',
+                );
+              }
+            }
+          } else {
+            // Even when no database write is needed, use the
+            // calculated state for the screen.
+            fanOn = evaluatedFanOn;
           }
         }
+
+        temperatures.add(temperature);
+        humidities.add(humidity);
+        fanStates.add(fanOn);
       }
 
-      if (selectedSetup == null) {
-        debugPrint('No room setup found. Using Room 1.');
+      // Fallback if no room is found in either table.
+      if (names.isEmpty) {
+        names.add('Room 1');
+        temperatures.add(0.0);
+        humidities.add(0.0);
+        fanStates.add(false);
+
+        records.add({
+          'id': null,
+          'user_id': user.id,
+          'user_email': _currentUserEmail ?? widget.email,
+          'room_name': 'Room 1',
+          'current_temperature': null,
+          'current_humidity': null,
+          'room_fan_status': 'OFF',
+        });
       }
 
-      // -------------------------------------------------
-      // STEP 4: EXTRACT ROOM NAMES AND ROOM COUNT
-      // -------------------------------------------------
+      int newCurrentIndex = 0;
 
-      final rawNames = selectedSetup?['room_names'];
-      final rawCount = selectedSetup?['number_of_rooms'];
+      if (previousRoomName != null) {
+        final index = names.indexOf(previousRoomName);
 
-      final List<String> originalNames = [];
-
-      if (rawNames is List) {
-        for (final item in rawNames) {
-          final name = item.toString().trim();
-
-          if (name.isNotEmpty) {
-            originalNames.add(name);
-          }
+        if (index >= 0) {
+          newCurrentIndex = index;
         }
       }
 
-      int roomCount;
+      if (!mounted) return;
 
-      if (rawCount is num) {
-        roomCount = rawCount.toInt().clamp(1, 20);
-      } else if (originalNames.isNotEmpty) {
-        roomCount = originalNames.length.clamp(1, 20);
-      } else {
-        roomCount = 1;
-      }
+      setState(() {
+        _roomRecords = records;
+        _roomNames = names;
+        _virtualTemperatures = temperatures;
+        _virtualHumidities = humidities;
+        _virtualFanStates = fanStates;
+        _currentRoomIndex = newCurrentIndex;
+        _roomsLoading = false;
+      });
 
-      // Make sure the room list matches the selected room count.
-      final List<String> finalOriginalNames = [];
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_pageController.hasClients) return;
 
-      for (int i = 0; i < roomCount; i++) {
-        if (i < originalNames.length) {
-          finalOriginalNames.add(originalNames[i]);
-        } else {
-          finalOriginalNames.add('Room ${i + 1}');
+        final currentPage = _pageController.page?.round();
+
+        if (currentPage != _currentRoomIndex) {
+          _pageController.jumpToPage(_currentRoomIndex);
         }
+      });
+
+      _syncFanAnimation();
+
+      debugPrint('Dashboard rooms: $_roomNames');
+      debugPrint('Dashboard room records: $_roomRecords');
+    } catch (e) {
+      debugPrint('Error loading rooms: $e');
+    } finally {
+      _isLoadingRooms = false;
+
+      if (mounted && _roomsLoading) {
+        setState(() => _roomsLoading = false);
       }
+    }
+  }
 
-      // -------------------------------------------------
-      // STEP 5: GET PENCIL-EDITED ROOM NAMES
-      // -------------------------------------------------
+  // =====================================================
+  // SIMULATE VIRTUAL ROOM SENSORS AND AUTOMATIC FANS
+  // =====================================================
 
-      final roomSettings = await supabase
-          .from('ventwin_room_settings')
-          .select('original_room_name, room_name')
-          .eq('user_id', user.id);
+  Future<void> _runVirtualRoomSimulation() async {
+    if (_isSimulating || !mounted) return;
 
-      final Map<String, String> editedRoomNames = {};
+    final user = Supabase.instance.client.auth.currentUser;
 
-      for (final setting in roomSettings) {
-        final originalName =
-            setting['original_room_name']?.toString().trim() ?? '';
+    if (user == null) return;
 
-        final editedName =
-            setting['room_name']?.toString().trim() ?? '';
+    if (_temperatureThreshold == null &&
+        _humidityThreshold == null) {
+      debugPrint(
+        'Virtual automatic control waiting for saved thresholds.',
+      );
+      return;
+    }
 
-        if (originalName.isNotEmpty && editedName.isNotEmpty) {
-          editedRoomNames[originalName] = editedName;
-        }
-      }
+    if (_roomRecords.length <= 1) return;
 
-      // -------------------------------------------------
-      // STEP 6: APPLY EDITED DISPLAY NAMES
-      // -------------------------------------------------
+    _isSimulating = true;
 
-      final List<String> displayNames = [];
+    try {
+      final supabase = Supabase.instance.client;
 
-      for (final originalName in finalOriginalNames) {
-        final editedName = editedRoomNames[originalName];
+      final updatedTemperatures =
+          List<double>.from(_virtualTemperatures);
 
-        displayNames.add(
-          editedName != null && editedName.isNotEmpty
-              ? editedName
-              : originalName,
+      final updatedHumidities =
+          List<double>.from(_virtualHumidities);
+
+      final updatedFanStates =
+          List<bool>.from(_virtualFanStates);
+
+      // Start from index 1 because index 0 is the
+      // physical room connected to the ESP32.
+      for (int i = 1; i < _roomRecords.length; i++) {
+        final room = _roomRecords[i];
+        final roomId = room['id'];
+
+        if (roomId == null) continue;
+
+        final newTemperature = _randomTemperature();
+        final newHumidity = _randomHumidity();
+
+        final previousFanState =
+            i < updatedFanStates.length
+                ? updatedFanStates[i]
+                : false;
+
+        final newFanState = _calculateVirtualFanState(
+          temperature: newTemperature,
+          humidity: newHumidity,
+          previousFanState: previousFanState,
+        );
+
+        updatedTemperatures[i] = newTemperature;
+        updatedHumidities[i] = newHumidity;
+        updatedFanStates[i] = newFanState;
+
+        // Update the database immediately.
+        await supabase
+            .from('ventwin_rooms')
+            .update({
+              'user_email': _currentUserEmail ?? widget.email,
+              'current_temperature': newTemperature,
+              'current_humidity': newHumidity,
+              'room_fan_status': newFanState ? 'ON' : 'OFF',
+            })
+            .eq('id', roomId)
+            .eq('user_id', user.id);
+
+        debugPrint(
+          'Virtual room ${_roomNames[i]} updated: '
+          'Temperature=$newTemperature, '
+          'Humidity=$newHumidity, '
+          'Fan=${newFanState ? 'ON' : 'OFF'}',
         );
       }
 
       if (!mounted) return;
 
-      // -------------------------------------------------
-      // STEP 7: INITIALIZE ROOM DATA
-      // -------------------------------------------------
-
       setState(() {
-        _originalRoomNames = finalOriginalNames;
-        _roomNames = displayNames;
+        _virtualTemperatures = updatedTemperatures;
+        _virtualHumidities = updatedHumidities;
+        _virtualFanStates = updatedFanStates;
 
-        _virtualTemperatures = List.generate(
-          roomCount,
-          (i) => 23 + _random.nextDouble() * 5,
-        );
+        // Keep local records consistent with the database.
+        for (int i = 1; i < _roomRecords.length; i++) {
+          _roomRecords[i]['current_temperature'] =
+              updatedTemperatures[i];
 
-        _virtualHumidities = List.generate(
-          roomCount,
-          (i) => 40 + _random.nextDouble() * 20,
-        );
+          _roomRecords[i]['current_humidity'] =
+              updatedHumidities[i];
 
-        _virtualFanStates = List<bool>.filled(
-          roomCount,
-          false,
-        );
-
-        _currentRoomIndex = 0;
-        _roomsLoading = false;
+          _roomRecords[i]['room_fan_status'] =
+              updatedFanStates[i] ? 'ON' : 'OFF';
+        }
       });
 
       _syncFanAnimation();
-
-      debugPrint('Original room names: $_originalRoomNames');
-      debugPrint('Displayed room names: $_roomNames');
-      debugPrint('Selected setup: ${selectedSetup == editSetup ? 'Edit Setup' : 'VenTwin System Data'}');
     } catch (e) {
-      debugPrint('Error loading rooms: $e');
+      debugPrint(
+        'Virtual room simulation/database update error: $e',
+      );
     } finally {
-      if (mounted && _roomsLoading) {
-        setState(() => _roomsLoading = false);
-      }
+      _isSimulating = false;
     }
+  }
+
+  // =====================================================
+  // SUPABASE REALTIME LISTENERS
+  // =====================================================
+
+  void _startRoomRealtimeUpdates() {
+    final supabase = Supabase.instance.client;
+    final user = supabase.auth.currentUser;
+
+    if (user == null) return;
+
+    _roomsChannel = supabase
+        .channel('dashboard_ventwin_rooms_${user.id}')
+        .onPostgresChanges(
+          event: PostgresChangeEvent.all,
+          schema: 'public',
+          table: 'ventwin_rooms',
+          filter: PostgresChangeFilter(
+            type: PostgresChangeFilterType.eq,
+            column: 'user_id',
+            value: user.id,
+          ),
+          callback: (payload) {
+            debugPrint('ventwin_rooms changed.');
+            _scheduleRoomRefresh();
+          },
+        )
+        .subscribe();
+
+    _editSetupChannel = supabase
+        .channel('dashboard_edit_setup_${user.id}')
+        .onPostgresChanges(
+          event: PostgresChangeEvent.all,
+          schema: 'public',
+          table: 'Edit Setup',
+          filter: PostgresChangeFilter(
+            type: PostgresChangeFilterType.eq,
+            column: 'user_id',
+            value: user.id,
+          ),
+          callback: (payload) {
+            debugPrint('Edit Setup changed.');
+            _scheduleRoomRefresh();
+          },
+        )
+        .subscribe();
+  }
+
+  void _scheduleRoomRefresh() {
+    if (!mounted) return;
+
+    _roomDebounceTimer?.cancel();
+
+    _roomDebounceTimer = Timer(
+      const Duration(milliseconds: 500),
+      () {
+        if (mounted) {
+          _loadRooms(showLoader: false);
+        }
+      },
+    );
   }
 
   // =====================================================
@@ -330,9 +788,7 @@ class _VenTwinDashboardScreenState
 
     _isConnecting = true;
 
-    if (mounted) {
-      setState(() {});
-    }
+    if (mounted) setState(() {});
 
     try {
       debugPrint('Attempting MQTT connection...');
@@ -341,9 +797,7 @@ class _VenTwinDashboardScreenState
 
       if (!mounted) return;
 
-      setState(() {
-        _isConnected = connected;
-      });
+      setState(() => _isConnected = connected);
 
       debugPrint(
         connected
@@ -359,9 +813,7 @@ class _VenTwinDashboardScreenState
     } finally {
       _isConnecting = false;
 
-      if (mounted) {
-        setState(() {});
-      }
+      if (mounted) setState(() {});
     }
   }
 
@@ -376,13 +828,17 @@ class _VenTwinDashboardScreenState
 
     _latestRealTelemetry = Map<String, dynamic>.from(data);
 
-    final fanValue = data['fan']?.toString().trim().toUpperCase();
+    final dynamic fanValue =
+        data['fan'] ?? data['fan_status'];
+
+    final fanStatus =
+        fanValue?.toString().trim().toUpperCase() ?? '';
 
     setState(() {
       _isConnected = true;
 
-      if (fanValue == 'ON' || fanValue == 'OFF') {
-        final telemetryFanState = fanValue == 'ON';
+      if (fanStatus == 'ON' || fanStatus == 'OFF') {
+        final telemetryFanState = fanStatus == 'ON';
 
         if (_requestedFanState != null) {
           if (telemetryFanState == _requestedFanState) {
@@ -394,17 +850,23 @@ class _VenTwinDashboardScreenState
         }
       }
 
-      _buttonStatus = data['button']?.toString() ?? _buttonStatus;
-      _controlMode = data['mode']?.toString() ?? _controlMode;
+      _buttonStatus =
+          data['button']?.toString() ?? _buttonStatus;
+
+      _controlMode =
+          data['mode']?.toString() ?? _controlMode;
     });
 
     if (_lastRealSensorUpdate == null) {
       _applyLatestRealSensorData();
-      _saveAllRoomsToSupabase();
     }
 
     _syncFanAnimation();
   }
+
+  // =====================================================
+  // APPLY REAL MQTT SENSOR READINGS
+  // =====================================================
 
   void _applyLatestRealSensorData() {
     if (!mounted || _latestRealTelemetry == null) return;
@@ -425,31 +887,8 @@ class _VenTwinDashboardScreenState
 
   double? _toDouble(dynamic value) {
     if (value is num) return value.toDouble();
+
     return double.tryParse(value?.toString() ?? '');
-  }
-
-  // =====================================================
-  // UPDATE VIRTUAL ROOMS
-  // =====================================================
-
-  void _updateVirtualRooms() {
-    if (!mounted || _roomNames.length <= 1) return;
-
-    setState(() {
-      for (int i = 1; i < _roomNames.length; i++) {
-        _virtualTemperatures[i] +=
-            (_random.nextDouble() - 0.5) * 0.6;
-
-        _virtualHumidities[i] +=
-            (_random.nextDouble() - 0.5) * 2.0;
-
-        _virtualTemperatures[i] =
-            _virtualTemperatures[i].clamp(18.0, 35.0).toDouble();
-
-        _virtualHumidities[i] =
-            _virtualHumidities[i].clamp(25.0, 80.0).toDouble();
-      }
-    });
   }
 
   // =====================================================
@@ -481,6 +920,10 @@ class _VenTwinDashboardScreenState
     }
   }
 
+  // =====================================================
+  // REAL FAN CONTROL THROUGH MQTT
+  // =====================================================
+
   void _toggleRealFan() {
     if (!_mqtt.isConnected || !_isConnected) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -495,9 +938,7 @@ class _VenTwinDashboardScreenState
 
     _requestedFanState = requestedState;
 
-    setState(() {
-      _realFanOn = requestedState;
-    });
+    setState(() => _realFanOn = requestedState);
 
     _syncFanAnimation();
 
@@ -505,128 +946,94 @@ class _VenTwinDashboardScreenState
       _mqtt.publishFanCommand(requestedState);
 
       debugPrint(
-        'Fan command sent: ${requestedState ? 'ON' : 'OFF'}',
+        'Real fan command sent: '
+        '${requestedState ? 'ON' : 'OFF'}',
       );
     } catch (e) {
+      _requestedFanState = null;
+
       debugPrint('MQTT publishing error: $e');
-    }
-  }
 
-  
-void _toggleVirtualFan() {
-  final index = _currentRoomIndex;
-
-  setState(() {
-    _virtualFanStates[index] = !_virtualFanStates[index];
-  });
-
-  _syncFanAnimation();
-
-  // Immediately save this room's updated fan status.
-  _saveVirtualFanState(index);
-}
-
-
-Future<void> _saveVirtualFanState(int index) async {
-  if (index <= 0 || index >= _roomNames.length) return;
-
-  await _saveRoomTelemetry(
-    roomName: _roomNames[index],
-    temperature: _virtualTemperatures[index],
-    humidity: _virtualHumidities[index],
-    fan: _virtualFanStates[index] ? 'ON' : 'OFF',
-    button: 'VIRTUAL',
-    mode: 'VIRTUAL',
-    deviceId: 'virtual_room_${index + 1}',
-  );
-}
-
-
-  // =====================================================
-  // SAVE ALL ROOMS TO SUPABASE
-  // =====================================================
-
-  Future<void> _saveAllRoomsToSupabase() async {
-    if (!mounted || _isSavingTelemetry || _roomNames.isEmpty) return;
-
-    _isSavingTelemetry = true;
-
-    try {
-      for (int i = 0; i < _roomNames.length; i++) {
-        final isReal = i == 0;
-
-        final temperature = isReal
-            ? _realTemperature
-            : _virtualTemperatures[i];
-
-        final humidity = isReal
-            ? _realHumidity
-            : _virtualHumidities[i];
-
-        final fanOn = isReal
-            ? _realFanOn
-            : _virtualFanStates[i];
-
-        // Do not save empty initial sensor readings.
-        if (isReal && _latestRealTelemetry == null) {
-          continue;
-        }
-
-        await _saveRoomTelemetry(
-          roomName: _roomNames[i],
-          temperature: temperature,
-          humidity: humidity,
-          fan: fanOn ? 'ON' : 'OFF',
-          button: isReal ? _buttonStatus : 'VIRTUAL',
-          mode: isReal ? _controlMode : 'VIRTUAL',
-          deviceId: isReal ? 'device01' : 'virtual_room_${i + 1}',
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Unable to send fan command: $e'),
+          ),
         );
       }
-    } finally {
-      _isSavingTelemetry = false;
     }
   }
 
-  Future<void> _saveRoomTelemetry({
-    required String roomName,
-    required double temperature,
-    required double humidity,
-    required String fan,
-    required String button,
-    required String mode,
-    required String deviceId,
-  }) async {
+  // =====================================================
+  // VIRTUAL FAN MANUAL CONTROL
+  // =====================================================
+
+  void _toggleVirtualFan() {
+    final index = _currentRoomIndex;
+
+    if (index <= 0 || index >= _roomRecords.length) {
+      return;
+    }
+
+    final newState = !_virtualFanStates[index];
+
+    setState(() {
+      _virtualFanStates[index] = newState;
+    });
+
+    _syncFanAnimation();
+
+    _saveVirtualFanState(index, newState);
+  }
+
+  // =====================================================
+  // SAVE VIRTUAL FAN STATUS
+  // =====================================================
+
+  Future<void> _saveVirtualFanState(
+    int index,
+    bool fanOn,
+  ) async {
+    if (index <= 0 || index >= _roomRecords.length) {
+      return;
+    }
+
     try {
       final supabase = Supabase.instance.client;
+      final user = supabase.auth.currentUser;
 
-      final email = widget.email.trim();
+      if (user == null) return;
 
-      if (email.isEmpty) {
-        debugPrint('ERROR: The email passed to the dashboard is empty.');
-        return;
-      }
+      final roomId = _roomRecords[index]['id'];
 
-      final telemetryData = {
-        'user_email': email,
-        'device_id': deviceId,
-        'room_name': roomName,
-        'temperature': temperature,
-        'humidity': humidity,
-        'fan': fan,
-        'button': button,
-        'mode': mode,
-      };
-
-      debugPrint('Saving telemetry for email: $email');
-      debugPrint('Telemetry data: $telemetryData');
+      if (roomId == null) return;
 
       await supabase
-          .from('ventwin_telemetry')
-          .insert(telemetryData);
+          .from('ventwin_rooms')
+          .update({
+            'user_email': _currentUserEmail ?? widget.email,
+            'room_fan_status': fanOn ? 'ON' : 'OFF',
+          })
+          .eq('id', roomId)
+          .eq('user_id', user.id);
 
-      debugPrint('Telemetry saved successfully for $email.');
+      _roomRecords[index]['room_fan_status'] =
+          fanOn ? 'ON' : 'OFF';
+
+      debugPrint(
+        'Virtual room ${_roomNames[index]} fan saved: '
+        '${fanOn ? 'ON' : 'OFF'}',
+      );
     } catch (e) {
-      debugPrint('SUPABASE INSERT ERROR: $e');
+      debugPrint('Error saving virtual fan status: $e');
+
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Could not save virtual fan status: $e'),
+        ),
+      );
     }
   }
 
@@ -637,9 +1044,7 @@ Future<void> _saveVirtualFanState(int index) async {
   void _onRoomChanged(int index) {
     if (!mounted) return;
 
-    setState(() {
-      _currentRoomIndex = index;
-    });
+    setState(() => _currentRoomIndex = index);
 
     _syncFanAnimation();
   }
@@ -652,10 +1057,20 @@ Future<void> _saveVirtualFanState(int index) async {
   void dispose() {
     _mqttRetryTimer?.cancel();
     _realSensorTimer?.cancel();
-    _virtualRoomTimer?.cancel();
-    _supabaseSaveTimer?.cancel();
+    _roomRefreshTimer?.cancel();
+    _roomDebounceTimer?.cancel();
+    _virtualSimulationTimer?.cancel();
 
     _telemetrySubscription?.cancel();
+
+    if (_roomsChannel != null) {
+      Supabase.instance.client.removeChannel(_roomsChannel!);
+    }
+
+    if (_editSetupChannel != null) {
+      Supabase.instance.client.removeChannel(_editSetupChannel!);
+    }
+
     _pageController.dispose();
     _fanController.dispose();
 
@@ -685,17 +1100,12 @@ Future<void> _saveVirtualFanState(int index) async {
             bottom: false,
             child: Center(
               child: ConstrainedBox(
-                constraints: const BoxConstraints(
-                  maxWidth: 480,
-                ),
+                constraints: const BoxConstraints(maxWidth: 480),
                 child: Column(
                   children: [
                     Padding(
                       padding: const EdgeInsets.fromLTRB(
-                        16,
-                        10,
-                        16,
-                        12,
+                        16, 10, 16, 12,
                       ),
                       child: Row(
                         children: [
@@ -703,7 +1113,8 @@ Future<void> _saveVirtualFanState(int index) async {
                           const SizedBox(width: 10),
                           const Expanded(
                             child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+                              crossAxisAlignment:
+                                  CrossAxisAlignment.start,
                               children: [
                                 Text(
                                   'VenTwin',
@@ -788,6 +1199,12 @@ Future<void> _saveVirtualFanState(int index) async {
                           child: CircularProgressIndicator(),
                         ),
                       )
+                    else if (_roomNames.isEmpty)
+                      const Expanded(
+                        child: Center(
+                          child: Text('No rooms available.'),
+                        ),
+                      )
                     else
                       Expanded(
                         child: PageView.builder(
@@ -828,6 +1245,20 @@ Future<void> _saveVirtualFanState(int index) async {
         ? _realHumidity
         : _virtualHumidities[index];
 
+    final room = index < _roomRecords.length
+        ? _roomRecords[index]
+        : <String, dynamic>{};
+
+    final roomEmail =
+        room['user_email']?.toString() ??
+        _currentUserEmail ??
+        widget.email;
+
+    final roomUserId =
+        room['user_id']?.toString() ??
+        _currentUserId ??
+        '';
+
     const navyColor = Color(0xFF0E3460);
     const mutedText = Color(0xFF5D6B7E);
     const greenDot = Color(0xFF158A3E);
@@ -837,7 +1268,7 @@ Future<void> _saveVirtualFanState(int index) async {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // ROOM NAME
+          // ROOM NAME AND TYPE
           Container(
             padding: const EdgeInsets.symmetric(
               horizontal: 18,
@@ -868,43 +1299,25 @@ Future<void> _saveVirtualFanState(int index) async {
                     ),
                   ),
                 ),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: isReal
-                        ? const Color(0xFFDFF3E3)
-                        : const Color(0xFFE5EEFA),
-                    borderRadius: BorderRadius.circular(20),
-                  ),
-                  child: Text(
-                    isReal ? 'REAL DEVICE' : 'VIRTUAL',
-                    style: TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.w700,
-                      color: isReal
-                          ? greenDot
-                          : const Color(0xFF2858B8),
-                    ),
-                  ),
-                ),
+                
               ],
             ),
           ),
 
-          const SizedBox(height: 14),
+          const SizedBox(height: 10),
 
+          
           // FAN CONTROL CARD
           Container(
             padding: const EdgeInsets.fromLTRB(16, 20, 16, 22),
             decoration: BoxDecoration(
-              color: const Color(0xFFE5EEFA).withValues(alpha: 0.88),
+              color: const Color(0xFFE5EEFA)
+                  .withValues(alpha: 0.88),
               borderRadius: BorderRadius.circular(26),
               boxShadow: [
                 BoxShadow(
-                  color: const Color(0xFF1A3B6E).withValues(alpha: 0.06),
+                  color: const Color(0xFF1A3B6E)
+                      .withValues(alpha: 0.06),
                   blurRadius: 20,
                   offset: const Offset(0, 8),
                 ),
@@ -998,7 +1411,8 @@ Future<void> _saveVirtualFanState(int index) async {
                           : _toggleFan,
                       style: ElevatedButton.styleFrom(
                         backgroundColor: Colors.transparent,
-                        disabledBackgroundColor: Colors.transparent,
+                        disabledBackgroundColor:
+                            Colors.transparent,
                         shadowColor: Colors.transparent,
                         foregroundColor: Colors.white,
                         shape: RoundedRectangleBorder(
@@ -1052,6 +1466,7 @@ Future<void> _saveVirtualFanState(int index) async {
             ],
           ),
 
+          
           const SizedBox(height: 16),
 
           // FAN STATUS
@@ -1072,7 +1487,8 @@ Future<void> _saveVirtualFanState(int index) async {
               ),
               boxShadow: [
                 BoxShadow(
-                  color: const Color(0xFF1A3B6E).withValues(alpha: 0.05),
+                  color: const Color(0xFF1A3B6E)
+                      .withValues(alpha: 0.05),
                   blurRadius: 14,
                   offset: const Offset(0, 5),
                 ),
@@ -1167,6 +1583,55 @@ Future<void> _saveVirtualFanState(int index) async {
 }
 
 // =====================================================
+// ROOM INFORMATION ROW
+// =====================================================
+
+class _InfoRow extends StatelessWidget {
+  const _InfoRow({
+    required this.label,
+    required this.value,
+    this.valueColor,
+  });
+
+  final String label;
+  final String value;
+  final Color? valueColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 112,
+            child: Text(
+              label,
+              style: const TextStyle(
+                fontSize: 12,
+                color: Color(0xFF5D6B7E),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              value,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: valueColor ?? const Color(0xFF0E3460),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// =====================================================
 // METRIC CARD
 // =====================================================
 
@@ -1195,7 +1660,8 @@ class _MetricCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(22),
         boxShadow: [
           BoxShadow(
-            color: const Color(0xFF1A3B6E).withValues(alpha: 0.06),
+            color: const Color(0xFF1A3B6E)
+                .withValues(alpha: 0.06),
             blurRadius: 16,
             offset: const Offset(0, 6),
           ),
@@ -1275,7 +1741,8 @@ class _FanDialWidget extends StatelessWidget {
               ),
               boxShadow: [
                 BoxShadow(
-                  color: const Color(0xFF1A3B6E).withValues(alpha: 0.10),
+                  color: const Color(0xFF1A3B6E)
+                      .withValues(alpha: 0.10),
                   blurRadius: 12,
                   offset: const Offset(0, 5),
                 ),
@@ -1609,9 +2076,19 @@ class _MiniBrandPainter extends CustomPainter {
       ..lineTo(w * 0.16, h * 0.34)
       ..lineTo(w * 0.22, h * 0.39)
       ..lineTo(w * 0.22, h * 0.76)
-      ..quadraticBezierTo(w * 0.22, h * 0.84, w * 0.30, h * 0.84)
+      ..quadraticBezierTo(
+        w * 0.22,
+        h * 0.84,
+        w * 0.30,
+        h * 0.84,
+      )
       ..lineTo(w * 0.68, h * 0.84)
-      ..quadraticBezierTo(w * 0.76, h * 0.84, w * 0.76, h * 0.76)
+      ..quadraticBezierTo(
+        w * 0.76,
+        h * 0.84,
+        w * 0.76,
+        h * 0.76,
+      )
       ..lineTo(w * 0.76, h * 0.45);
 
     canvas.drawPath(
