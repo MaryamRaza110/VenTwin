@@ -55,7 +55,7 @@ class _EditSetupScreenState extends State<EditSetupScreen> {
     );
 
     _timerController = TextEditingController(
-      text: widget.fanTimer.toInt().toString(),
+      text: widget.fanTimer.toString(),
     );
 
     _roomNames = List<String>.from(widget.roomNames);
@@ -69,6 +69,43 @@ class _EditSetupScreenState extends State<EditSetupScreen> {
     _timerController.dispose();
     super.dispose();
   }
+
+  // --------------------------------------------------
+  // MESSAGE
+  // --------------------------------------------------
+
+  void _showMessage(String message) {
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        duration: const Duration(seconds: 4),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+  }
+
+  // --------------------------------------------------
+  // ROOM NAME PARSER
+  // --------------------------------------------------
+
+  List<String> _parseRoomNames(dynamic value) {
+    if (value == null) return [];
+
+    if (value is List) {
+      return value
+          .map((item) => item.toString().trim())
+          .where((item) => item.isNotEmpty)
+          .toList();
+    }
+
+    return [];
+  }
+
+  // --------------------------------------------------
+  // INPUT DECORATION
+  // --------------------------------------------------
 
   InputDecoration _inputDecoration({
     required String label,
@@ -123,11 +160,7 @@ class _EditSetupScreenState extends State<EditSetupScreen> {
     if (_roomNames.any(
       (name) => name.toLowerCase() == cleanName.toLowerCase(),
     )) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('A room with this name already exists.'),
-        ),
-      );
+      _showMessage('A room with this name already exists.');
       return;
     }
 
@@ -142,139 +175,139 @@ class _EditSetupScreenState extends State<EditSetupScreen> {
   // --------------------------------------------------
 
   Future<void> _deleteRoom(String roomName) async {
-  final user = Supabase.instance.client.auth.currentUser;
+    final user = Supabase.instance.client.auth.currentUser;
 
-  if (user == null) {
-    return;
-  }
-
-  if (_deletingRooms.contains(roomName)) return;
-
-  setState(() {
-    _deletingRooms.add(roomName);
-  });
-
-  try {
-    final supabase = Supabase.instance.client;
-
-    // Find the latest Edit Setup record for this user.
-    final setupRecord = await supabase
-        .from('Edit Setup')
-        .select('id, room_names, number_of_rooms')
-        .eq('user_id', user.id)
-        .order('created_at', ascending: false)
-        .limit(1)
-        .maybeSingle();
-
-    if (setupRecord == null) {
-      throw Exception('No Edit Setup record was found for this user.');
+    if (user == null) {
+      _showMessage('Please sign in again.');
+      return;
     }
 
-    final recordId = setupRecord['id'];
-
-    // Read the saved room names from Supabase.
-    final savedNames = List<String>.from(
-      (setupRecord['room_names'] as List? ?? [])
-          .map((name) => name.toString()),
-    );
-
-    // Remove the selected room.
-    savedNames.remove(roomName);
-
-    // Update the actual Edit Setup record.
-    final updatedRecord = await supabase
-        .from('Edit Setup')
-        .update({
-          'room_names': savedNames,
-          'number_of_rooms': savedNames.length,
-        })
-        .eq('id', recordId)
-        .eq('user_id', user.id)
-        .select('id')
-        .maybeSingle();
-
-    if (updatedRecord == null) {
-      throw Exception(
-        'Supabase did not update the Edit Setup record. Check your permissions and record ID.',
-      );
+    if (_deletingRooms.contains(roomName) || _isSaving) {
+      return;
     }
-
-    // Also remove the room's related records.
-    await supabase
-        .from('ventwin_room_settings')
-        .delete()
-        .eq('user_id', user.id)
-        .eq('original_room_name', roomName);
-
-    await supabase
-        .from('ventwin_rooms')
-        .delete()
-        .eq('user_id', user.id)
-        .eq('room_name', roomName);
-
-    // Update the screen.
-    if (!mounted) return;
 
     setState(() {
-      _roomNames.remove(roomName);
-      _totalRooms = _roomNames.length;
+      _deletingRooms.add(roomName);
     });
 
-    _showMessage('$roomName deleted successfully.');
-  } catch (e) {
-    debugPrint('DELETE ROOM ERROR: $e');
+    try {
+      final supabase = Supabase.instance.client;
 
-    if (mounted) {
-      _showMessage('Unable to delete room: $e');
-    }
-  } finally {
-    if (mounted) {
+      final setupRecord = await supabase
+          .from('Edit Setup')
+          .select('id, room_names, number_of_rooms')
+          .eq('user_id', user.id)
+          .order('created_at', ascending: false)
+          .limit(1)
+          .maybeSingle();
+
+      if (setupRecord == null) {
+        throw Exception('No Edit Setup record was found.');
+      }
+
+      final recordId = setupRecord['id'];
+
+      final savedNames = _parseRoomNames(
+        setupRecord['room_names'],
+      );
+
+      savedNames.removeWhere(
+        (name) => name.toLowerCase() == roomName.toLowerCase(),
+      );
+
+      final updatedRecord = await supabase
+          .from('Edit Setup')
+          .update({
+            'room_names': savedNames,
+            'number_of_rooms': savedNames.length,
+          })
+          .eq('id', recordId)
+          .eq('user_id', user.id)
+          .select('id')
+          .maybeSingle();
+
+      if (updatedRecord == null) {
+        throw Exception(
+          'Supabase did not update the room list. Check your permissions.',
+        );
+      }
+
+      await supabase
+          .from('ventwin_room_settings')
+          .delete()
+          .eq('user_id', user.id)
+          .eq('original_room_name', roomName);
+
+      await supabase
+          .from('ventwin_rooms')
+          .delete()
+          .eq('user_id', user.id)
+          .eq('room_name', roomName);
+
+      if (!mounted) return;
+
       setState(() {
-        _deletingRooms.remove(roomName);
+        _roomNames.removeWhere(
+          (name) => name.toLowerCase() == roomName.toLowerCase(),
+        );
+
+        _totalRooms = _roomNames.length;
       });
+
+      _showMessage('$roomName deleted successfully.');
+    } catch (e) {
+      debugPrint('DELETE ROOM ERROR: $e');
+
+      if (mounted) {
+        _showMessage('Unable to delete room: $e');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _deletingRooms.remove(roomName);
+        });
+      }
     }
   }
-}
-
-void _showMessage(String message) {
-  if (!mounted) return;
-
-  ScaffoldMessenger.of(context).showSnackBar(
-    SnackBar(
-      content: Text(message),
-      duration: const Duration(seconds: 3),
-      behavior: SnackBarBehavior.floating,
-    ),
-  );
-}
 
   // --------------------------------------------------
   // SAVE CHANGES
   // --------------------------------------------------
 
   Future<void> _saveChanges() async {
-    if (_isSaving) return;
+    if (_isSaving || _deletingRooms.isNotEmpty) return;
 
-    final form = _formKey.currentState;
-    if (form == null || !form.validate()) return;
+    if (!_formKey.currentState!.validate()) return;
 
-    final temperature =
-        double.tryParse(_temperatureController.text.trim());
+    // Temperature is DOUBLE.
+    final double? temperature = double.tryParse(
+      _temperatureController.text.trim(),
+    );
 
-    final humidity =
-        int.tryParse(_humidityController.text.trim());
+    // Humidity is INTEGER.
+    final int? humidity = int.tryParse(
+      _humidityController.text.trim(),
+    );
 
-    final timer =
-        int.tryParse(_timerController.text.trim());
+    final int? timer = int.tryParse(
+      _timerController.text.trim(),
+    );
 
     if (temperature == null ||
+        !temperature.isFinite ||
         humidity == null ||
         timer == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Please enter valid values.'),
-        ),
-      );
+      _showMessage('Please enter valid values.');
+      return;
+    }
+
+    if (humidity < 0 || humidity > 100) {
+      _showMessage('Humidity must be between 0 and 100.');
+      return;
+    }
+
+    if (timer < 0) {
+      _showMessage('Fan timer cannot be negative.');
       return;
     }
 
@@ -282,11 +315,7 @@ void _showMessage(String message) {
         Supabase.instance.client.auth.currentUser;
 
     if (currentUser == null) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Please sign in again.'),
-        ),
-      );
+      _showMessage('Please sign in again.');
       return;
     }
 
@@ -297,12 +326,30 @@ void _showMessage(String message) {
     try {
       final supabase = Supabase.instance.client;
 
-      if (widget.recordId == null) {
-        throw Exception('Edit Setup record ID is missing.');
+      // Find the latest Edit Setup record for this user.
+      final latestRecord = await supabase
+          .from('Edit Setup')
+          .select('id')
+          .eq('user_id', currentUser.id)
+          .order('created_at', ascending: false)
+          .limit(1)
+          .maybeSingle();
+
+      if (latestRecord == null) {
+        throw Exception(
+          'No Edit Setup record was found for your account.',
+        );
       }
 
-      // Update the existing Edit Setup record.
-      await supabase
+      final latestRecordId = latestRecord['id'];
+
+      debugPrint('Updating record: $latestRecordId');
+      debugPrint('Temperature: $temperature');
+      debugPrint('Humidity: $humidity');
+      debugPrint('Fan timer: $timer');
+
+      // Save changes in Supabase.
+      final updatedRecord = await supabase
           .from('Edit Setup')
           .update({
             'user_email': currentUser.email,
@@ -312,27 +359,43 @@ void _showMessage(String message) {
             'number_of_rooms': _roomNames.length,
             'room_names': _roomNames,
           })
-          .eq('id', widget.recordId)
-          .eq('user_id', currentUser.id);
+          .eq('id', latestRecordId)
+          .eq('user_id', currentUser.id)
+          .select(
+            'id, set_temperature, set_humidity, fan_timer, '
+            'number_of_rooms, room_names',
+          )
+          .maybeSingle();
 
-      // Publish the updated temperature and humidity thresholds.
-      final mqttSent = await MqttService.publishSettingsOnce(
+      if (updatedRecord == null) {
+        throw Exception(
+          'Supabase did not update your record. '
+          'Check your RLS permissions.',
+        );
+      }
+
+      debugPrint('SUPABASE UPDATE SUCCESS: $updatedRecord');
+
+      // Publish the new thresholds through MQTT.
+      final bool mqttSent =
+          await MqttService.publishSettingsOnce(
         temperature: temperature,
         humidity: humidity,
       );
 
-      if (!mqttSent) {
-        debugPrint(
-          'WARNING: Edit Setup saved in Supabase, '
-          'but MQTT publishing failed.',
+      if (!mounted) return;
+
+      if (mqttSent) {
+        _showMessage('Setup changes saved successfully.');
+      } else {
+        _showMessage(
+          'Supabase saved successfully, but MQTT publishing failed.',
         );
       }
 
-      if (!mounted) return;
-
       Navigator.of(context).pop(true);
     } catch (e) {
-      debugPrint('EDIT SETUP UPDATE ERROR: $e');
+      debugPrint('EDIT SETUP SAVE ERROR: $e');
 
       if (!mounted) return;
 
@@ -340,12 +403,7 @@ void _showMessage(String message) {
         _isSaving = false;
       });
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Unable to save changes: $e'),
-          duration: const Duration(seconds: 8),
-        ),
-      );
+      _showMessage('Unable to save changes: $e');
     }
   }
 
@@ -471,7 +529,6 @@ void _showMessage(String message) {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        // VENTILATION SETTINGS
                         Container(
                           padding: const EdgeInsets.all(20),
                           decoration: BoxDecoration(
@@ -507,10 +564,12 @@ void _showMessage(String message) {
                                   icon: Icons.thermostat,
                                 ),
                                 validator: (value) {
-                                  final number =
-                                      double.tryParse(value?.trim() ?? '');
+                                  final number = double.tryParse(
+                                    value?.trim() ?? '',
+                                  );
 
-                                  if (number == null) {
+                                  if (number == null ||
+                                      !number.isFinite) {
                                     return 'Enter a valid temperature.';
                                   }
 
@@ -521,21 +580,19 @@ void _showMessage(String message) {
 
                               TextFormField(
                                 controller: _humidityController,
-                                keyboardType:
-                                    const TextInputType.numberWithOptions(
-                                  decimal: true,
-                                ),
+                                keyboardType: TextInputType.number,
                                 decoration: _inputDecoration(
                                   label: 'Humidity Change',
                                   suffix: '%',
                                   icon: Icons.water_drop_outlined,
                                 ),
                                 validator: (value) {
-                                  final number =
-                                      double.tryParse(value?.trim() ?? '');
+                                  final number = int.tryParse(
+                                    value?.trim() ?? '',
+                                  );
 
                                   if (number == null) {
-                                    return 'Enter a valid humidity value.';
+                                    return 'Enter a whole humidity value.';
                                   }
 
                                   if (number < 0 || number > 100) {
@@ -556,8 +613,9 @@ void _showMessage(String message) {
                                   icon: Icons.timer_outlined,
                                 ),
                                 validator: (value) {
-                                  final number =
-                                      int.tryParse(value?.trim() ?? '');
+                                  final number = int.tryParse(
+                                    value?.trim() ?? '',
+                                  );
 
                                   if (number == null || number < 0) {
                                     return 'Enter a valid timer in minutes.';
@@ -572,7 +630,6 @@ void _showMessage(String message) {
 
                         const SizedBox(height: 16),
 
-                        // ROOM MANAGEMENT
                         Container(
                           padding: const EdgeInsets.all(20),
                           decoration: BoxDecoration(
@@ -649,7 +706,6 @@ void _showMessage(String message) {
 
                         const SizedBox(height: 22),
 
-                        // SAVE BUTTON
                         SizedBox(
                           height: 54,
                           child: DecoratedBox(

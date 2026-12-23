@@ -68,7 +68,11 @@ class _RoomsScreenState extends State<RoomsScreen>
   bool _isSavingAverageData = false;
 
   bool _virtualRoomsInitialized = false;
+  bool _isInitializingVirtualRooms = false;
   bool _isDriftingVirtualRooms = false;
+  bool _isRecalculatingVirtualFans = false;
+
+  String? _lastRoomIdsSignature;
 
   double? _lastSavedAverageTemperature;
   double? _lastSavedAverageHumidity;
@@ -83,7 +87,7 @@ class _RoomsScreenState extends State<RoomsScreen>
 
   Map<String, Map<String, dynamic>> _roomSettings = {};
 
-  // Thresholds loaded from Edit Setup.
+  // Thresholds loaded from the latest Edit Setup record.
   double? _setTemperatureThreshold;
   double? _setHumidityThreshold;
 
@@ -115,9 +119,7 @@ class _RoomsScreenState extends State<RoomsScreen>
           _hasReceivedSharedTelemetry = true;
         });
 
-        // Initialize virtual rooms when real MQTT readings arrive.
         unawaited(_initializeVirtualRoomsFromMqtt());
-
         unawaited(_saveRoomAveragesToSupabase());
       },
       onError: (error) {
@@ -329,13 +331,24 @@ class _RoomsScreenState extends State<RoomsScreen>
 
     final rawNames = response['room_names'];
 
-    if (rawNames is! List) {
+    dynamic decodedNames = rawNames;
+
+    // Support both a Supabase array and a JSON string.
+    if (rawNames is String) {
+      try {
+        decodedNames = jsonDecode(rawNames);
+      } catch (_) {
+        decodedNames = null;
+      }
+    }
+
+    if (decodedNames is! List) {
       return [];
     }
 
     final List<String> roomNames = [];
 
-    for (final item in rawNames) {
+    for (final item in decodedNames) {
       final name = item.toString().trim();
 
       if (name.isNotEmpty &&
@@ -345,6 +358,40 @@ class _RoomsScreenState extends State<RoomsScreen>
     }
 
     return roomNames;
+  }
+
+  // --------------------------------------------------
+  // ORDER ROOMS USING EDIT SETUP ROOM NAMES
+  // --------------------------------------------------
+
+  List<Map<String, dynamic>> _orderRooms(
+    List<Map<String, dynamic>> rooms,
+    List<String> configuredNames,
+  ) {
+    if (configuredNames.isEmpty) {
+      return rooms;
+    }
+
+    final remaining = List<Map<String, dynamic>>.from(rooms);
+    final ordered = <Map<String, dynamic>>[];
+
+    for (final configuredName in configuredNames) {
+      final index = remaining.indexWhere(
+        (room) =>
+            (room['room_name']?.toString().trim() ?? '')
+                .toLowerCase() ==
+            configuredName.trim().toLowerCase(),
+      );
+
+      if (index != -1) {
+        ordered.add(remaining.removeAt(index));
+      }
+    }
+
+    // Keep any unmatched database rooms after configured rooms.
+    ordered.addAll(remaining);
+
+    return ordered;
   }
 
   // --------------------------------------------------
@@ -380,6 +427,12 @@ class _RoomsScreenState extends State<RoomsScreen>
           .limit(1)
           .maybeSingle();
 
+      final oldTemperatureThreshold =
+          _setTemperatureThreshold;
+
+      final oldHumidityThreshold =
+          _setHumidityThreshold;
+
       _setTemperatureThreshold =
           _toNullableDouble(
         setupResponse?['set_temperature'],
@@ -395,6 +448,10 @@ class _RoomsScreenState extends State<RoomsScreen>
         'temperature=$_setTemperatureThreshold, '
         'humidity=$_setHumidityThreshold',
       );
+
+      // Get configured room names.
+      final configuredNames =
+          await _loadConfiguredRoomNames(user.id);
 
       // Load all configured rooms.
       final roomsResponse = await supabase
@@ -419,6 +476,22 @@ class _RoomsScreenState extends State<RoomsScreen>
         });
       }
 
+      // Make sure Room 1 is the first configured room.
+      final orderedRooms = _orderRooms(
+        updatedRooms,
+        configuredNames,
+      );
+
+      // Detect changes to the room list.
+      final newSignature = orderedRooms
+          .map((room) => room['id'].toString())
+          .join('|');
+
+      if (_lastRoomIdsSignature != newSignature) {
+        _virtualRoomsInitialized = false;
+        _lastRoomIdsSignature = newSignature;
+      }
+
       // Load room names and schedules.
       final settingsResponse = await supabase
           .from('ventwin_room_settings')
@@ -440,7 +513,7 @@ class _RoomsScreenState extends State<RoomsScreen>
       if (!mounted) return;
 
       setState(() {
-        _rooms = updatedRooms;
+        _rooms = orderedRooms;
         _roomSettings = settings;
         _isLoading = false;
         _errorMessage = null;
@@ -459,9 +532,24 @@ class _RoomsScreenState extends State<RoomsScreen>
         );
       }
 
+      // If the thresholds changed, update virtual fan states.
+      final thresholdsChanged =
+          oldTemperatureThreshold !=
+                  _setTemperatureThreshold ||
+              oldHumidityThreshold !=
+                  _setHumidityThreshold;
+
+      if (thresholdsChanged) {
+        await _recalculateVirtualFanStatuses();
+      } else {
+        // Also correct any virtual fan state that does not
+        // match its current readings and configured thresholds.
+        await _recalculateVirtualFanStatuses();
+      }
+
       unawaited(_saveRoomAveragesToSupabase());
 
-      // Initialize virtual rooms if MQTT data is already available.
+      // Initialize virtual rooms if MQTT data is available.
       unawaited(_initializeVirtualRoomsFromMqtt());
     } catch (e) {
       debugPrint('Rooms loading error: $e');
@@ -523,7 +611,7 @@ class _RoomsScreenState extends State<RoomsScreen>
             room['humidity'],
       );
 
-      // Room 1 always uses the latest physical MQTT readings.
+      // Room 1 uses the latest physical MQTT readings.
       if (index == 0 && _liveTelemetry != null) {
         temperature = _toNullableDouble(
               _liveTelemetry!['temperature'],
@@ -848,31 +936,149 @@ class _RoomsScreenState extends State<RoomsScreen>
     final humidityThreshold =
         _setHumidityThreshold;
 
+    // Do not guess a fan state until BOTH thresholds exist.
+    if (temperatureThreshold == null ||
+        humidityThreshold == null) {
+      return previousFanOn ? 'ON' : 'OFF';
+    }
+
+    // FAN ON:
+    // Either temperature OR humidity reaches its threshold.
     final temperatureExceeded =
-        temperatureThreshold != null &&
-            temperature >= temperatureThreshold;
+        temperature >= temperatureThreshold;
 
     final humidityExceeded =
-        humidityThreshold != null &&
-            humidity >= humidityThreshold;
+        humidity >= humidityThreshold;
 
     if (temperatureExceeded || humidityExceeded) {
       return 'ON';
     }
 
+    // FAN OFF:
+    // BOTH temperature AND humidity must be safely below
+    // their respective thresholds.
     final temperatureSafe =
-        temperatureThreshold == null ||
-            temperature <= temperatureThreshold - 1;
+        temperature <= temperatureThreshold - 1;
 
     final humiditySafe =
-        humidityThreshold == null ||
-            humidity <= humidityThreshold - 5;
+        humidity <= humidityThreshold - 5;
 
     if (temperatureSafe && humiditySafe) {
       return 'OFF';
     }
 
+    // Hysteresis:
+    // Keep the previous state between ON and OFF thresholds.
     return previousFanOn ? 'ON' : 'OFF';
+  }
+
+  // --------------------------------------------------
+  // RECALCULATE ALL VIRTUAL FAN STATUSES
+  // --------------------------------------------------
+
+  Future<void> _recalculateVirtualFanStatuses() async {
+    if (_isRecalculatingVirtualFans ||
+        !mounted ||
+        _rooms.length <= 1) {
+      return;
+    }
+
+    // Both configured thresholds are required.
+    if (_setTemperatureThreshold == null ||
+        _setHumidityThreshold == null) {
+      debugPrint(
+        'Virtual fan recalculation skipped: '
+        'temperature or humidity threshold is missing.',
+      );
+      return;
+    }
+
+    final user = supabase.auth.currentUser;
+
+    if (user == null) return;
+
+    _isRecalculatingVirtualFans = true;
+
+    bool changed = false;
+
+    try {
+      // Index 0 is physical Room 1. Never change its fan.
+      for (int index = 1;
+          index < _rooms.length;
+          index++) {
+        if (!mounted) return;
+
+        final room = _rooms[index];
+        final roomId = room['id'];
+
+        if (roomId == null) continue;
+
+        final temperature = _toNullableDouble(
+          room['current_temperature'] ??
+              room['temperature'],
+        );
+
+        final humidity = _toNullableDouble(
+          room['current_humidity'] ??
+              room['humidity'],
+        );
+
+        if (temperature == null || humidity == null) {
+          continue;
+        }
+
+        final previousFanOn = _isFanOn(
+          room['room_fan_status'] ?? room['fan'],
+        );
+
+        final newFanStatus = _calculateVirtualFanStatus(
+          temperature: temperature,
+          humidity: humidity,
+          previousFanOn: previousFanOn,
+        );
+
+        final oldFanStatus =
+            previousFanOn ? 'ON' : 'OFF';
+
+        if (newFanStatus == oldFanStatus) {
+          continue;
+        }
+
+        await supabase
+            .from('ventwin_rooms')
+            .update({
+              'room_fan_status': newFanStatus,
+            })
+            .eq('id', roomId)
+            .eq('user_id', user.id);
+
+        _rooms[index] = {
+          ..._rooms[index],
+          'fan': newFanStatus,
+          'room_fan_status': newFanStatus,
+        };
+
+        changed = true;
+
+        debugPrint(
+          'Virtual fan recalculated: '
+          '${room['room_name']} | '
+          '$oldFanStatus -> $newFanStatus | '
+          'Temperature: $temperature | '
+          'Humidity: $humidity',
+        );
+      }
+
+      if (changed && mounted) {
+        setState(() {});
+      }
+    } catch (e) {
+      debugPrint(
+        'Virtual fan recalculation error: $e',
+      );
+    } finally {
+      _isRecalculatingVirtualFans = false;
+    }
   }
 
   // --------------------------------------------------
@@ -895,8 +1101,20 @@ class _RoomsScreenState extends State<RoomsScreen>
 
   Future<void> _initializeVirtualRoomsFromMqtt() async {
     if (_virtualRoomsInitialized ||
+        _isInitializingVirtualRooms ||
+        _isLoadingRooms ||
         _rooms.length <= 1 ||
         _liveTelemetry == null) {
+      return;
+    }
+
+    // Do not initialize virtual fans without configured thresholds.
+    if (_setTemperatureThreshold == null ||
+        _setHumidityThreshold == null) {
+      debugPrint(
+        'Virtual room initialization waiting for '
+        'Edit Setup thresholds.',
+      );
       return;
     }
 
@@ -919,8 +1137,7 @@ class _RoomsScreenState extends State<RoomsScreen>
 
     if (user == null) return;
 
-    // Prevent multiple MQTT messages from initializing the rooms twice.
-    _virtualRoomsInitialized = true;
+    _isInitializingVirtualRooms = true;
 
     try {
       // Start at index 1. Never modify physical Room 1.
@@ -981,9 +1198,12 @@ class _RoomsScreenState extends State<RoomsScreen>
         debugPrint(
           'Virtual room initialized: ${room['room_name']} | '
           'Temperature: ${temperature.toStringAsFixed(1)}°C | '
-          'Humidity: ${humidity.toStringAsFixed(1)}%',
+          'Humidity: ${humidity.toStringAsFixed(1)}% | '
+          'Fan: $fanStatus',
         );
       }
+
+      _virtualRoomsInitialized = true;
 
       if (mounted) {
         setState(() {});
@@ -991,7 +1211,7 @@ class _RoomsScreenState extends State<RoomsScreen>
 
       await _saveRoomAveragesToSupabase();
 
-      // Start the gradual changes.
+      // Start gradual virtual sensor changes.
       _scheduleNextVirtualDrift();
     } catch (e) {
       _virtualRoomsInitialized = false;
@@ -999,6 +1219,8 @@ class _RoomsScreenState extends State<RoomsScreen>
       debugPrint(
         'Virtual room initialization error: $e',
       );
+    } finally {
+      _isInitializingVirtualRooms = false;
     }
   }
 
@@ -1093,6 +1315,8 @@ class _RoomsScreenState extends State<RoomsScreen>
           room['room_fan_status'] ?? room['fan'],
         );
 
+        // Fan state is calculated from thresholds.
+        // It is never randomly changed.
         final fanStatus = _calculateVirtualFanStatus(
           temperature: newTemperature,
           humidity: newHumidity,
@@ -1124,11 +1348,12 @@ class _RoomsScreenState extends State<RoomsScreen>
         debugPrint(
           'Virtual room changed: ${room['room_name']} | '
           'Temperature: '
-          '${oldTemperature.toStringAsFixed(1)} → '
+          '${oldTemperature.toStringAsFixed(1)} -> '
           '${newTemperature.toStringAsFixed(1)}°C | '
           'Humidity: '
-          '${oldHumidity.toStringAsFixed(1)} → '
-          '${newHumidity.toStringAsFixed(1)}%',
+          '${oldHumidity.toStringAsFixed(1)} -> '
+          '${newHumidity.toStringAsFixed(1)}% | '
+          'Fan: $fanStatus',
         );
       }
 
@@ -1905,7 +2130,7 @@ class _RoomsScreenState extends State<RoomsScreen>
 
     final isPhysicalRoom = index == 0;
 
-    // Room 1 always uses live MQTT readings.
+    // Room 1 uses live MQTT readings.
     // Other rooms use their own saved virtual readings.
     final telemetry = isPhysicalRoom
         ? {
@@ -1916,11 +2141,14 @@ class _RoomsScreenState extends State<RoomsScreen>
             if (_liveTelemetry?['humidity'] != null)
               'humidity':
                   _liveTelemetry!['humidity'],
-            if (_liveTelemetry?['fan'] != null)
-              'fan': _liveTelemetry!['fan'],
-            if (_liveTelemetry?['fan_status'] != null &&
-                _liveTelemetry?['fan'] == null)
-              'fan': _liveTelemetry!['fan_status'],
+
+            // Do not use a stale Supabase fan status for
+            // the physical room when live MQTT fan data
+            // has not arrived yet.
+            'fan': _liveTelemetry == null
+                ? null
+                : (_liveTelemetry!['fan'] ??
+                    _liveTelemetry!['fan_status']),
           }
         : room;
 
