@@ -5,7 +5,6 @@ import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:ventwin_app/edit_setup.dart';
 
-// import 'after_logout.dart';
 import 'account_setup.dart';
 
 class ProfileScreen extends StatefulWidget {
@@ -70,7 +69,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
       final email = currentUser.email ?? widget.userEmail;
 
-      // Load original account and system setup information.
       final data = await supabase
           .from('VenTwin System Data')
           .select()
@@ -87,7 +85,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
         );
       }
 
-      // Load the latest Edit Setup record.
       final latestEditSetup = await supabase
           .from('Edit Setup')
           .select()
@@ -97,8 +94,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
           .limit(1)
           .maybeSingle();
 
-      // Prefer the latest Edit Setup values.
-      // If no edit record exists, use original System Data.
       final settings = latestEditSetup ?? data;
 
       final rawRoomNames = settings['room_names'];
@@ -156,6 +151,139 @@ class _ProfileScreenState extends State<ProfileScreen> {
         ),
       );
     }
+  }
+
+  // Opens the Account Details popup without leaving the Profile screen.
+  void _showAccountDetailsDialog() {
+    showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: 'Account Details',
+      barrierColor: Colors.black.withValues(alpha: 0.35),
+      transitionDuration: const Duration(milliseconds: 300),
+      pageBuilder: (dialogContext, animation, secondaryAnimation) {
+        return Center(
+          child: Material(
+            color: Colors.transparent,
+            child: Container(
+              width: MediaQuery.of(dialogContext).size.width * 0.88,
+              constraints: const BoxConstraints(maxWidth: 390),
+              padding: const EdgeInsets.fromLTRB(20, 20, 20, 18),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(24),
+                boxShadow: [
+                  BoxShadow(
+                    color: const Color(0xFF0E3460).withValues(alpha: 0.18),
+                    blurRadius: 30,
+                    offset: const Offset(0, 12),
+                  ),
+                ],
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 43,
+                        height: 43,
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFE5EFFC),
+                          borderRadius: BorderRadius.circular(13),
+                        ),
+                        child: const Icon(
+                          Icons.person_outline,
+                          color: Color(0xFF0E3460),
+                          size: 25,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      const Expanded(
+                        child: Text(
+                          'Account Details',
+                          style: TextStyle(
+                            fontSize: 20,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF0E3460),
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        onPressed: () => Navigator.pop(dialogContext),
+                        icon: const Icon(
+                          Icons.close,
+                          color: Color(0xFF5D6B7E),
+                        ),
+                        tooltip: 'Close',
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 18),
+                  _detail(
+                    Icons.badge_outlined,
+                    'User ID',
+                    _userId,
+                  ),
+                  _detail(
+                    Icons.location_on_outlined,
+                    'Location',
+                    _location,
+                  ),
+                  _detail(
+                    Icons.meeting_room_outlined,
+                    'Total Rooms',
+                    '$_totalRooms',
+                  ),
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 45,
+                    child: ElevatedButton(
+                      onPressed: () => Navigator.pop(dialogContext),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFF2858B8),
+                        foregroundColor: Colors.white,
+                        elevation: 0,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(13),
+                        ),
+                      ),
+                      child: const Text(
+                        'Close',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+      transitionBuilder: (context, animation, secondaryAnimation, child) {
+        final curvedAnimation = CurvedAnimation(
+          parent: animation,
+          curve: Curves.easeOutBack,
+          reverseCurve: Curves.easeIn,
+        );
+
+        return FadeTransition(
+          opacity: animation,
+          child: ScaleTransition(
+            scale: Tween<double>(
+              begin: 0.75,
+              end: 1.0,
+            ).animate(curvedAnimation),
+            child: child,
+          ),
+        );
+      },
+    );
   }
 
   Future<void> _openEditSetup() async {
@@ -240,36 +368,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }
   }
 
-  Future<void> _onResetSetup() async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Reset Setup'),
-        content: const Text(
-          'Are you sure you want to reset your account and WiFi configuration?',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Reset'),
-          ),
-        ],
-      ),
-    );
-
-    if ((confirmed ?? false) && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Device setup has been reset.'),
-        ),
-      );
-    }
-  }
-
   Widget _sectionCard({
     required String title,
     required IconData icon,
@@ -317,30 +415,41 @@ class _ProfileScreenState extends State<ProfileScreen> {
     );
   }
 
-  Widget _detail(
-    IconData icon,
-    String label,
-    String value,
-  ) {
-    return Column(
+  Widget _detail(IconData icon, String title, String value) {
+  return Padding(
+    padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 14),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _DetailRow(
-          icon: icon,
-          label: label,
-          trailing: Text(
-            value,
-            textAlign: TextAlign.right,
-            style: const TextStyle(
-              fontSize: 16,
-              fontWeight: FontWeight.w500,
-              color: Color(0xFF0E3460),
-            ),
+        Icon(icon, size: 25, color: venTwinBlue),
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 5),
+              Text(
+                value,
+                style: const TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w500,
+                ),
+                softWrap: true,
+              ),
+            ],
           ),
         ),
-        const Divider(height: 1, color: Color(0xFFEDF1F7)),
       ],
-    );
-  }
+    ),
+  );
+}
 
   @override
   Widget build(BuildContext context) {
@@ -540,22 +649,34 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       ),
                       const SizedBox(height: 16),
 
-                      _sectionCard(
-                        title: 'Account Details',
-                        icon: Icons.person_outline,
-                        children: [
-                          _detail(Icons.badge_outlined, 'User ID', _userId),
-                          _detail(
-                            Icons.location_on_outlined,
-                            'Location',
-                            _location,
-                          ),
-                          _detail(
-                            Icons.meeting_room_outlined,
-                            'Total Rooms',
-                            '$_totalRooms',
-                          ),
-                        ],
+                      // Tappable Account Details section
+                      GestureDetector(
+                        onTap: _showAccountDetailsDialog,
+                        child: _sectionCard(
+                          title: 'Account Details',
+                          icon: Icons.person_outline,
+                          children: const [
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    'Tap to view your account information',
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      color: Color(0xFF5D6B7E),
+                                    ),
+                                  ),
+                                ),
+                                Icon(
+                                  Icons.open_in_full,
+                                  size: 19,
+                                  color: Color(0xFF2864CC),
+                                ),
+                              ],
+                            ),
+                            SizedBox(height: 5),
+                          ],
+                        ),
                       ),
                       const SizedBox(height: 16),
 
@@ -631,42 +752,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                 Icon(Icons.arrow_forward, size: 22),
                               ],
                             ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-
-                      SizedBox(
-                        width: double.infinity,
-                        height: 50,
-                        child: OutlinedButton(
-                          onPressed: _onResetSetup,
-                          style: OutlinedButton.styleFrom(
-                            backgroundColor:
-                                Colors.white.withValues(alpha: 0.92),
-                            foregroundColor: navyColor,
-                            side: const BorderSide(
-                              color: Color(0xFFD6DCE6),
-                              width: 1.3,
-                            ),
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(16),
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: const [
-                              Icon(Icons.refresh, size: 22, color: navyColor),
-                              SizedBox(width: 8),
-                              Text(
-                                'Reset Setup',
-                                style: TextStyle(
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.w600,
-                                  color: navyColor,
-                                ),
-                              ),
-                            ],
                           ),
                         ),
                       ),

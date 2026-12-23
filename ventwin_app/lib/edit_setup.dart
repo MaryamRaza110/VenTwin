@@ -36,6 +36,7 @@ class _EditSetupScreenState extends State<EditSetupScreen> {
   late int _totalRooms;
 
   bool _isSaving = false;
+  final Set<String> _deletingRooms = {};
 
   static const Color navy = Color(0xFF0E3460);
   static const Color blue = Color(0xFF2858B8);
@@ -83,127 +84,274 @@ class _EditSetupScreenState extends State<EditSetupScreen> {
       labelStyle: const TextStyle(color: muted),
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
-        borderSide: const BorderSide(color: Color(0xFFD6DCE6)),
+        borderSide: const BorderSide(
+          color: Color(0xFFD6DCE6),
+        ),
       ),
       enabledBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
-        borderSide: const BorderSide(color: Color(0xFFD6DCE6)),
+        borderSide: const BorderSide(
+          color: Color(0xFFD6DCE6),
+        ),
       ),
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(14),
-        borderSide: const BorderSide(color: blue, width: 1.5),
+        borderSide: const BorderSide(
+          color: blue,
+          width: 1.5,
+        ),
       ),
     );
   }
 
-  
-Future<void> _addRoom() async {
-  final roomName = await showDialog<String>(
-    context: context,
-    builder: (dialogContext) => const _AddRoomDialog(),
-  );
+  // --------------------------------------------------
+  // ADD ROOM
+  // --------------------------------------------------
 
-  if (!mounted || roomName == null || roomName.trim().isEmpty) {
+  Future<void> _addRoom() async {
+    final roomName = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => const _AddRoomDialog(),
+    );
+
+    if (!mounted || roomName == null || roomName.trim().isEmpty) {
+      return;
+    }
+
+    final cleanName = roomName.trim();
+
+    if (_roomNames.any(
+      (name) => name.toLowerCase() == cleanName.toLowerCase(),
+    )) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('A room with this name already exists.'),
+        ),
+      );
+      return;
+    }
+
+    setState(() {
+      _roomNames.add(cleanName);
+      _totalRooms = _roomNames.length;
+    });
+  }
+
+  // --------------------------------------------------
+  // DELETE ROOM
+  // --------------------------------------------------
+
+  Future<void> _deleteRoom(String roomName) async {
+  final user = Supabase.instance.client.auth.currentUser;
+
+  if (user == null) {
     return;
   }
+
+  if (_deletingRooms.contains(roomName)) return;
 
   setState(() {
-    _roomNames.add(roomName.trim());
-    _totalRooms = _roomNames.length;
-  });
-}
-
-
-  
-
-Future<void> _saveChanges() async {
-  if (_isSaving) return;
-
-  final form = _formKey.currentState;
-  if (form == null || !form.validate()) return;
-
-  final temperature =
-      double.tryParse(_temperatureController.text.trim());
-
-  final humidity =
-      int.tryParse(_humidityController.text.trim());
-
-  final timer =
-      int.tryParse(_timerController.text.trim());
-
-  if (temperature == null ||
-      humidity == null ||
-      timer == null) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('Please enter valid values.'),
-      ),
-    );
-    return;
-  }
-
-  final currentUser =
-      Supabase.instance.client.auth.currentUser;
-
-  if (currentUser == null) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('Please sign in again.'),
-      ),
-    );
-    return;
-  }
-
-  setState(() {
-    _isSaving = true;
+    _deletingRooms.add(roomName);
   });
 
   try {
     final supabase = Supabase.instance.client;
 
-    await supabase.from('Edit Setup').insert({
-      'user_id': currentUser.id,
-      'user_email': currentUser.email,
-      'set_temperature': temperature,
-      'set_humidity': humidity,
-      'fan_timer': timer,
-      'number_of_rooms': _totalRooms,
-      'room_names': _roomNames,
-    });
+    // Find the latest Edit Setup record for this user.
+    final setupRecord = await supabase
+        .from('Edit Setup')
+        .select('id, room_names, number_of_rooms')
+        .eq('user_id', user.id)
+        .order('created_at', ascending: false)
+        .limit(1)
+        .maybeSingle();
 
-    final mqttSent = await MqttService.publishSettingsOnce(
-  temperature: temperature,
-  humidity: humidity,
-);
+    if (setupRecord == null) {
+      throw Exception('No Edit Setup record was found for this user.');
+    }
 
-if (!mqttSent) {
-  debugPrint(
-    'WARNING: Edit Setup saved in Supabase, '
-    'but MQTT publishing failed.',
-  );
-}
+    final recordId = setupRecord['id'];
 
-    if (!mounted) return;
+    // Read the saved room names from Supabase.
+    final savedNames = List<String>.from(
+      (setupRecord['room_names'] as List? ?? [])
+          .map((name) => name.toString()),
+    );
 
-    Navigator.of(context).pop(true);
-  } catch (e) {
-    debugPrint('EDIT SETUP INSERT ERROR: $e');
+    // Remove the selected room.
+    savedNames.remove(roomName);
 
+    // Update the actual Edit Setup record.
+    final updatedRecord = await supabase
+        .from('Edit Setup')
+        .update({
+          'room_names': savedNames,
+          'number_of_rooms': savedNames.length,
+        })
+        .eq('id', recordId)
+        .eq('user_id', user.id)
+        .select('id')
+        .maybeSingle();
+
+    if (updatedRecord == null) {
+      throw Exception(
+        'Supabase did not update the Edit Setup record. Check your permissions and record ID.',
+      );
+    }
+
+    // Also remove the room's related records.
+    await supabase
+        .from('ventwin_room_settings')
+        .delete()
+        .eq('user_id', user.id)
+        .eq('original_room_name', roomName);
+
+    await supabase
+        .from('ventwin_rooms')
+        .delete()
+        .eq('user_id', user.id)
+        .eq('room_name', roomName);
+
+    // Update the screen.
     if (!mounted) return;
 
     setState(() {
-      _isSaving = false;
+      _roomNames.remove(roomName);
+      _totalRooms = _roomNames.length;
     });
 
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('Unable to save changes: $e'),
-        duration: const Duration(seconds: 8),
-      ),
-    );
+    _showMessage('$roomName deleted successfully.');
+  } catch (e) {
+    debugPrint('DELETE ROOM ERROR: $e');
+
+    if (mounted) {
+      _showMessage('Unable to delete room: $e');
+    }
+  } finally {
+    if (mounted) {
+      setState(() {
+        _deletingRooms.remove(roomName);
+      });
+    }
   }
 }
 
+void _showMessage(String message) {
+  if (!mounted) return;
+
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(
+      content: Text(message),
+      duration: const Duration(seconds: 3),
+      behavior: SnackBarBehavior.floating,
+    ),
+  );
+}
+
+  // --------------------------------------------------
+  // SAVE CHANGES
+  // --------------------------------------------------
+
+  Future<void> _saveChanges() async {
+    if (_isSaving) return;
+
+    final form = _formKey.currentState;
+    if (form == null || !form.validate()) return;
+
+    final temperature =
+        double.tryParse(_temperatureController.text.trim());
+
+    final humidity =
+        int.tryParse(_humidityController.text.trim());
+
+    final timer =
+        int.tryParse(_timerController.text.trim());
+
+    if (temperature == null ||
+        humidity == null ||
+        timer == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Please enter valid values.'),
+        ),
+      );
+      return;
+    }
+
+    final currentUser =
+        Supabase.instance.client.auth.currentUser;
+
+    if (currentUser == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Please sign in again.'),
+        ),
+      );
+      return;
+    }
+
+    setState(() {
+      _isSaving = true;
+    });
+
+    try {
+      final supabase = Supabase.instance.client;
+
+      if (widget.recordId == null) {
+        throw Exception('Edit Setup record ID is missing.');
+      }
+
+      // Update the existing Edit Setup record.
+      await supabase
+          .from('Edit Setup')
+          .update({
+            'user_email': currentUser.email,
+            'set_temperature': temperature,
+            'set_humidity': humidity,
+            'fan_timer': timer,
+            'number_of_rooms': _roomNames.length,
+            'room_names': _roomNames,
+          })
+          .eq('id', widget.recordId)
+          .eq('user_id', currentUser.id);
+
+      // Publish the updated temperature and humidity thresholds.
+      final mqttSent = await MqttService.publishSettingsOnce(
+        temperature: temperature,
+        humidity: humidity,
+      );
+
+      if (!mqttSent) {
+        debugPrint(
+          'WARNING: Edit Setup saved in Supabase, '
+          'but MQTT publishing failed.',
+        );
+      }
+
+      if (!mounted) return;
+
+      Navigator.of(context).pop(true);
+    } catch (e) {
+      debugPrint('EDIT SETUP UPDATE ERROR: $e');
+
+      if (!mounted) return;
+
+      setState(() {
+        _isSaving = false;
+      });
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Unable to save changes: $e'),
+          duration: const Duration(seconds: 8),
+        ),
+      );
+    }
+  }
+
+  // --------------------------------------------------
+  // SECTION TITLE
+  // --------------------------------------------------
 
   Widget _sectionTitle(String title, IconData icon) {
     return Row(
@@ -221,6 +369,72 @@ if (!mqttSent) {
       ],
     );
   }
+
+  // --------------------------------------------------
+  // ROOM LIST ITEM
+  // --------------------------------------------------
+
+  Widget _buildRoomItem(String roomName) {
+    final isDeleting = _deletingRooms.contains(roomName);
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 9),
+      child: Container(
+        padding: const EdgeInsets.symmetric(
+          horizontal: 13,
+          vertical: 7,
+        ),
+        decoration: BoxDecoration(
+          color: const Color(0xFFF0F5FD),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Row(
+          children: [
+            const Icon(
+              Icons.meeting_room,
+              color: blue,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                roomName,
+                style: const TextStyle(
+                  color: navy,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+            IconButton(
+              tooltip: 'Remove $roomName',
+              visualDensity: VisualDensity.compact,
+              onPressed: isDeleting || _isSaving
+                  ? null
+                  : () => _deleteRoom(roomName),
+              icon: isDeleting
+                  ? const SizedBox(
+                      width: 19,
+                      height: 19,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.red,
+                      ),
+                    )
+                  : const Icon(
+                      Icons.delete_outline_rounded,
+                      color: Colors.red,
+                      size: 23,
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // --------------------------------------------------
+  // BUILD
+  // --------------------------------------------------
 
   @override
   Widget build(BuildContext context) {
@@ -257,6 +471,7 @@ if (!mqttSent) {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
+                        // VENTILATION SETTINGS
                         Container(
                           padding: const EdgeInsets.all(20),
                           decoration: BoxDecoration(
@@ -354,8 +569,10 @@ if (!mqttSent) {
                             ],
                           ),
                         ),
+
                         const SizedBox(height: 16),
 
+                        // ROOM MANAGEMENT
                         Container(
                           padding: const EdgeInsets.all(20),
                           decoration: BoxDecoration(
@@ -390,41 +607,7 @@ if (!mqttSent) {
                               const SizedBox(height: 12),
 
                               if (_roomNames.isNotEmpty)
-                                ..._roomNames.asMap().entries.map(
-                                  (entry) => Padding(
-                                    padding: const EdgeInsets.only(bottom: 9),
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 13,
-                                        vertical: 12,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: const Color(0xFFF0F5FD),
-                                        borderRadius:
-                                            BorderRadius.circular(12),
-                                      ),
-                                      child: Row(
-                                        children: [
-                                          const Icon(
-                                            Icons.meeting_room,
-                                            color: blue,
-                                          ),
-                                          const SizedBox(width: 10),
-                                          Expanded(
-                                            child: Text(
-                                              entry.value,
-                                              style: const TextStyle(
-                                                color: navy,
-                                                fontSize: 15,
-                                                fontWeight: FontWeight.w500,
-                                              ),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                )
+                                ..._roomNames.map(_buildRoomItem)
                               else
                                 const Text(
                                   'No room names have been added yet.',
@@ -440,7 +623,7 @@ if (!mqttSent) {
                                 width: double.infinity,
                                 height: 48,
                                 child: OutlinedButton.icon(
-                                  onPressed: _addRoom,
+                                  onPressed: _isSaving ? null : _addRoom,
                                   icon: const Icon(Icons.add),
                                   label: const Text(
                                     'Add a Room',
@@ -463,8 +646,10 @@ if (!mqttSent) {
                             ],
                           ),
                         ),
+
                         const SizedBox(height: 22),
 
+                        // SAVE BUTTON
                         SizedBox(
                           height: 54,
                           child: DecoratedBox(
@@ -488,7 +673,10 @@ if (!mqttSent) {
                               ],
                             ),
                             child: ElevatedButton(
-                              onPressed: _isSaving ? null : _saveChanges,
+                              onPressed: _isSaving ||
+                                      _deletingRooms.isNotEmpty
+                                  ? null
+                                  : _saveChanges,
                               style: ElevatedButton.styleFrom(
                                 backgroundColor: Colors.transparent,
                                 shadowColor: Colors.transparent,
@@ -511,7 +699,10 @@ if (!mqttSent) {
                                       mainAxisAlignment:
                                           MainAxisAlignment.center,
                                       children: [
-                                        Icon(Icons.save_outlined, size: 22),
+                                        Icon(
+                                          Icons.save_outlined,
+                                          size: 22,
+                                        ),
                                         SizedBox(width: 9),
                                         Text(
                                           'Save Changes',
@@ -538,6 +729,10 @@ if (!mqttSent) {
   }
 }
 
+// ------------------------------------------------------
+// BACKGROUND
+// ------------------------------------------------------
+
 class _EditBackgroundPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
@@ -547,7 +742,14 @@ class _EditBackgroundPainter extends CustomPainter {
     final topArc = Path()
       ..moveTo(0, 0)
       ..lineTo(w * 0.52, 0)
-      ..cubicTo(w * 0.42, h * 0.12, w * 0.16, h * 0.14, 0, h * 0.24)
+      ..cubicTo(
+        w * 0.42,
+        h * 0.12,
+        w * 0.16,
+        h * 0.14,
+        0,
+        h * 0.24,
+      )
       ..close();
 
     canvas.drawPath(
@@ -579,7 +781,9 @@ class _EditBackgroundPainter extends CustomPainter {
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
-
+// ------------------------------------------------------
+// ADD ROOM DIALOG
+// ------------------------------------------------------
 
 class _AddRoomDialog extends StatefulWidget {
   const _AddRoomDialog({super.key});
@@ -589,7 +793,8 @@ class _AddRoomDialog extends StatefulWidget {
 }
 
 class _AddRoomDialogState extends State<_AddRoomDialog> {
-  final TextEditingController _controller = TextEditingController();
+  final TextEditingController _controller =
+      TextEditingController();
 
   @override
   void dispose() {
@@ -620,6 +825,7 @@ class _AddRoomDialogState extends State<_AddRoomDialog> {
         ),
         onSubmitted: (value) {
           final name = value.trim();
+
           if (name.isNotEmpty) {
             Navigator.pop(context, name);
           }

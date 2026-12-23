@@ -54,12 +54,11 @@ class VenTwinBottomNavBar extends StatelessWidget {
               // WEATHER ICON - OPENS EXISTING STATS SCREEN
               _VenTwinNavItem(
                 icon: Icons.wb_cloudy_rounded,
-                label: '',
+                label: 'Weather Update',
                 isSelected: selectedIndex == 1,
                 activeColor: activeBlue,
                 inactiveColor: inactiveSlate,
                 onTap: () => onSelect(1),
-                iconOnly: true,
               ),
 
               // ROOMS
